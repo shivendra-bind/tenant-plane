@@ -1,0 +1,187 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tenant-plane"
+version = "0.1.0b1"
+description = "A reusable Django package for tenant-aware organization and authorization boundaries"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Shivendra Bind" }]
+keywords = [
+    "django",
+    "multi-tenant",
+    "tenancy",
+    "rls",
+    "postgresql",
+    "rbac",
+    "authorization",
+    "permissions",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Web Environment",
+    "Framework :: Django",
+    "Framework :: Django :: 4.2",
+    "Framework :: Django :: 5.2",
+    "Framework :: Django :: 6.1",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Security",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
+requires-python = ">=3.11"
+dependencies = [
+    "django>=4.2",
+    "psycopg[binary]>=3.2",
+]
+
+[project.urls]
+Homepage = "https://github.com/shivendra-bind/tenant-plane"
+Repository = "https://github.com/shivendra-bind/tenant-plane"
+Issues = "https://github.com/shivendra-bind/tenant-plane/issues"
+Changelog = "https://github.com/shivendra-bind/tenant-plane/blob/master/CHANGELOG.md"
+
+[project.optional-dependencies]
+allauth = ["django-allauth"]
+drf = ["djangorestframework"]
+
+[project.entry-points.pytest11]
+tenant_plane = "tenant_plane.testing.plugin"
+
+[dependency-groups]
+dev = [
+    "django-allauth>=65.23.2",
+    "django-stubs>=6.1.3",
+    "djangorestframework>=3.18.3",
+    "hypothesis>=6",
+    "import-linter>=2.0",
+    "mypy>=2.5.0",
+    "pip-audit>=2.10.1",
+    "pre-commit>=4.7.0",
+    "pytest>=8",
+    "pytest-cov>=7.1.0",
+    "pytest-django>=4.8",
+    "pytest-xdist>=3.9.0",
+    "ruff>=0.6",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tenant_plane"]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "tests.project.settings"
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = ["-n", "auto", "--cov", "--cov-report=term-missing"]
+markers = [
+    "owner_only: needs the owner database role; skipped when TENANT_PLANE_TEST_AS_APP_ROLE=1",
+]
+
+[tool.ruff]
+src = ["src", "tests"]
+line-length = 100
+
+[tool.ruff.lint.per-file-ignores]
+"tests/contrib/*" = ["RUF012"]  # DRF view classes use plain class-level lists
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+plugins = ["mypy_django_plugin.main"]
+strict = true
+warn_unreachable = true
+files = ["src/tenant_plane", "tests"]
+
+[[tool.mypy.overrides]]
+module = "tests.*"
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+
+[[tool.mypy.overrides]]
+module = "tenant_plane.*.migrations.*"
+ignore_errors = true
+
+[tool.django-stubs]
+django_settings_module = "tests.project.settings"
+
+[tool.coverage.run]
+source = ["tenant_plane"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 70
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+]
+
+[tool.importlinter]
+root_package = "tenant_plane"
+
+[[tool.importlinter.contracts]]
+name = "Apps depend only downwards: tenancy <- org <- authz <- delegation <- api <- contrib, testing"
+type = "layers"
+layers = [
+    "tenant_plane.contrib | tenant_plane.testing",
+    "tenant_plane.api",
+    "tenant_plane.delegation",
+    "tenant_plane.authz",
+    "tenant_plane.org",
+    "tenant_plane.tenancy",
+]
+
+[[tool.importlinter.contracts]]
+name = "audit only subscribes to signals and imports no other tenant_plane app"
+type = "forbidden"
+source_modules = ["tenant_plane.audit"]
+forbidden_modules = [
+    "tenant_plane.tenancy",
+    "tenant_plane.org",
+    "tenant_plane.authz",
+    "tenant_plane.delegation",
+    "tenant_plane.api",
+    "tenant_plane.contrib",
+    "tenant_plane.testing",
+]
+
+[[tool.importlinter.contracts]]
+name = "Within contrib, drf may use allauth but not the reverse"
+type = "layers"
+layers = [
+    "tenant_plane.contrib.drf",
+    "tenant_plane.contrib.allauth",
+]
+
+[[tool.importlinter.contracts]]
+name = "Shared modules import nothing above them"
+type = "forbidden"
+source_modules = ["tenant_plane.conf", "tenant_plane.signals", "tenant_plane.request_id"]
+forbidden_modules = [
+    "tenant_plane.tenancy",
+    "tenant_plane.org",
+    "tenant_plane.authz",
+    "tenant_plane.delegation",
+    "tenant_plane.audit",
+    "tenant_plane.api",
+    "tenant_plane.contrib",
+    "tenant_plane.testing",
+]
+
+[[tool.mypy.overrides]]
+module = ["rest_framework", "rest_framework.*", "allauth", "allauth.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["tenant_plane.contrib.drf.*", "tenant_plane.contrib.allauth.*", "tests.contrib.*"]
+disallow_subclassing_any = false
