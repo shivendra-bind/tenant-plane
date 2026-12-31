@@ -59,6 +59,10 @@ jobs:
       POSTGRES_DB: tenant_plane
       POSTGRES_USER: tenant_plane
       POSTGRES_PASSWORD: tenant_plane_ci
+      POSTGRES_MIGRATOR_USER: tenant_plane_migrator
+      POSTGRES_MIGRATOR_PASSWORD: tenant_plane_migrator_ci
+      POSTGRES_APP_USER: tenant_plane_app
+      POSTGRES_APP_PASSWORD: tenant_plane_app_ci
       POSTGRES_HOST: localhost
       POSTGRES_PORT: "5432"
     steps:
@@ -73,12 +77,15 @@ jobs:
       - run: uv run --no-sync python manage.py check
       - run: uv run --no-sync pytest --cov-report=xml:coverage.xml
       - run: make coverage-floors RUN="uv run --no-sync"
-      - run: psql -v ON_ERROR_STOP=1 -h localhost -U tenant_plane -d tenant_plane -f docker/postgres/init/02-ums-db.sql
+      - name: Create the migrator and application roles and the example databases
+        run: |
+          for file in 01-roles 02-ums-db 03-saas-db; do
+            psql -v ON_ERROR_STOP=1 -h localhost -U tenant_plane -d tenant_plane -f "docker/postgres/init/$file.sql"
+          done
         env:
           PGPASSWORD: tenant_plane_ci
-      - run: psql -v ON_ERROR_STOP=1 -h localhost -U tenant_plane -d tenant_plane -f docker/postgres/init/03-saas-db.sql
-        env:
-          PGPASSWORD: tenant_plane_ci
+      - name: Migrate the SaaS example as the migrator, then seed it as the application role
+        run: make seed-saas RUN="uv run --no-sync"
       - run: PYTHONPATH=examples/ums UMS_POSTGRES_DB=tenant_plane_ums uv run --no-sync python examples/ums/manage.py makemigrations --check --dry-run
       - run: PYTHONPATH=examples/ums UMS_POSTGRES_DB=tenant_plane_ums uv run --no-sync python examples/ums/manage.py check
       - run: PYTHONPATH=examples/ums UMS_POSTGRES_DB=tenant_plane_ums uv run --no-sync pytest -o DJANGO_SETTINGS_MODULE=ums_project.settings -o addopts="-n auto" examples/ums/tests

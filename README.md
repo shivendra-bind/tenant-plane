@@ -191,17 +191,15 @@ projects. `make run-saas` seeds and serves the SaaS one.
 
 ## Deployment
 
-- **Database roles.** Run migrations as the owner of the tables and the
-  application as a different role that is not a superuser and lacks `BYPASSRLS`.
-  Superusers and roles with `BYPASSRLS` ignore row-level security. Verify with
-  `python manage.py tenant_plane_check_rls`.
+- **Database roles.** Use three, as described in [Database roles](#database-roles).
+  Verify with `python manage.py tenant_plane_check_rls`, run as the application role.
 - **Behaviour under RLS.** Outside `context(tenant)` the application role sees no
   tenant rows, so wrap task and script code in it. `.unscoped()` cannot read
   other tenants, and a write that targets another tenant's row may fail with a
   database error instead of `TenantMismatchError`.
 - **Scheduled commands.** `expire_grants`, `expire_invitations`, `sync_groups`.
   `audit_partitions` and `audit_prune` change audit tables, so run them as the
-  owner role.
+  migrator.
 - **Request ids.** Every request gets one, recorded on `DecisionLog` rows. To keep
   your proxy's id, set `TENANT_PLANE["REQUEST_ID_HEADER"] = "X-Request-ID"`, only
   if the proxy overwrites that header. In a task, use
@@ -210,18 +208,63 @@ projects. `make run-saas` seeds and serves the SaaS one.
 See the [host-app checklist](docs/threat-model.md#5-host-app-checklist) before
 going to production.
 
-## PostgreSQL prerequisites
+## Database roles
 
-The `org` app's initial migration creates the `btree_gist` and `ltree`
-extensions if they are not already installed. The database role running
-migrations must have permission to create extensions. A database administrator
-can install them before migrations when the application migration role does not
-have that permission.
+| Role | Used for | Rights |
+| --- | --- | --- |
+| Superuser | Creating roles, databases and extensions. Never in Django settings. | Everything |
+| Migrator | `migrate`, `audit_partitions`, `audit_prune` | Owns the tables |
+| Application | Web, workers and every other command | Reads and writes rows |
+
+Neither the migrator nor the application role is a superuser or has `BYPASSRLS`:
+both attributes switch row-level security off. Never make the application role a
+member of the migrator, because the owner of a table can disable its policies and
+prune the audit log.
+
+Run this as the superuser, connected to the application's database:
 
 ```sql
+CREATE ROLE myapp_migrator LOGIN PASSWORD '...' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+CREATE ROLE myapp_app LOGIN PASSWORD '...' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+
+-- The migrations use these, and skip creating them when they exist.
 CREATE EXTENSION IF NOT EXISTS btree_gist;
 CREATE EXTENSION IF NOT EXISTS ltree;
+
+GRANT USAGE, CREATE ON SCHEMA public TO myapp_migrator;
+GRANT USAGE ON SCHEMA public TO myapp_app;
+
+-- Applies to every table the migrator creates from now on.
+ALTER DEFAULT PRIVILEGES FOR ROLE myapp_migrator IN SCHEMA public
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO myapp_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE myapp_migrator IN SCHEMA public
+    GRANT USAGE, SELECT ON SEQUENCES TO myapp_app;
 ```
+
+If another role already owns the tables, make the migrator their owner and grant the
+application role access to them.
+[`database-grants.sql`](docker/postgres/init/include/database-grants.sql) does both
+for the development database.
+
+Row-level security is forced, so it applies to the migrator too. A data migration
+that touches tenant-scoped tables sees **no rows and raises no error** unless it
+works through the tenants one at a time:
+
+```python
+def forwards(apps, schema_editor):
+    for tenant in Tenant.objects.all():
+        with context(tenant):
+            ...
+```
+
+[`0005_trim_document_titles.py`](examples/saas/workspaces/migrations/0005_trim_document_titles.py)
+in the SaaS example is a complete one, with tests.
+
+The same applies to a foreign key added to a table that already has rows: PostgreSQL
+checks them through the policies, sees none and accepts the key. `EnableTenantRLS` and
+`AddTenantUnitConstraints` handle this for the unit keys they add. Around your own, run
+`ALTER TABLE ... NO FORCE ROW LEVEL SECURITY` on both tables, then `FORCE` again, in the
+same migration.
 
 ## Local development
 
@@ -232,19 +275,21 @@ then start the database:
 cp .env.example .env
 make db-up    # stop later with: make db-down
 uv sync
-uv run --env-file .env python manage.py migrate
-uv run --env-file .env python manage.py runserver
+make migrate  # as the migrator
+make run      # as the application role
 ```
 
 Load database environment variables with `uv run --env-file .env <cmd>` (or
 `export UV_ENV_FILE=.env` once per shell) for `pytest` and `manage.py`.
 
-The database has a migration/owner role (`POSTGRES_USER`) and a separate
-non-owner application role (`POSTGRES_APP_USER`). The latter has ordinary
-table and sequence access but cannot bypass row-level security, making it
-suitable for checking RLS behavior. `make db-up` initializes or updates this
-role even when the database volume already exists. Migrations should continue
-to run as the owner role.
+`.env` holds the three [database roles](#database-roles): the superuser
+(`POSTGRES_USER`), the migrator (`POSTGRES_MIGRATOR_USER`) and the application role
+(`POSTGRES_APP_USER`). `manage.py` connects as `POSTGRES_USER` unless told otherwise,
+which pytest needs in order to create databases. Use the `make` targets for the rest.
+
+If your `.env` predates the migrator, copy the two `POSTGRES_MIGRATOR_*` lines from
+`.env.example` and run `make db-up`. It creates the role and hands it the existing
+tables, keeping their data.
 
 The credentials in `.env.example` are for local development only. Do not use
 them outside a development environment.

@@ -8,8 +8,14 @@ RUN ?= uv run
 # Module:minimum percent, checked against the last ``make test``. The total has its own gate.
 COVERAGE_FLOORS = tenancy:90 org:88 authz:84 delegation:83 audit:82 contrib:88 testing:85
 
+# The superuser in POSTGRES_USER is only for pytest and `make db-init`. Everything else connects as
+# the migrator, which owns the tables, or as the application role, which RLS applies to.
+AS_MIGRATOR = POSTGRES_USER="$(POSTGRES_MIGRATOR_USER)" POSTGRES_PASSWORD="$(POSTGRES_MIGRATOR_PASSWORD)"
+AS_APP = POSTGRES_USER="$(POSTGRES_APP_USER)" POSTGRES_PASSWORD="$(POSTGRES_APP_PASSWORD)"
+SAAS = PYTHONPATH=examples/saas SAAS_POSTGRES_DB=tenant_plane_saas SAAS_BASE_DOMAIN=saas.localhost
+
 .DEFAULT_GOAL := help
-.PHONY: help install db-up db-down db-init migrate run run-saas fmt lint format-check typecheck imports \
+.PHONY: help install db-up db-down db-init migrate run seed-saas run-saas fmt lint format-check typecheck imports \
 	migrations-check test coverage-floors test-app-role tenancy-only-check examples-check audit check
 
 help: ## Show available targets
@@ -22,27 +28,28 @@ db-up: ## Start PostgreSQL 18 via Docker Compose
 	docker compose up -d --wait db
 	$(MAKE) db-init
 
-db-init: ## Create/update the non-owner application role and the example databases
-	docker compose exec -T db psql -v ON_ERROR_STOP=1 -U "$(POSTGRES_USER)" -d "$(POSTGRES_DB)" \
-		-f /docker-entrypoint-initdb.d/01-app-role.sql
-	docker compose exec -T db psql -v ON_ERROR_STOP=1 -U "$(POSTGRES_USER)" -d "$(POSTGRES_DB)" \
-		-f /docker-entrypoint-initdb.d/02-ums-db.sql
-	docker compose exec -T db psql -v ON_ERROR_STOP=1 -U "$(POSTGRES_USER)" -d "$(POSTGRES_DB)" \
-		-f /docker-entrypoint-initdb.d/03-saas-db.sql
+db-init: ## Create/update the migrator and application roles and the example databases
+	@set -e; for file in 01-roles 02-ums-db 03-saas-db; do \
+		docker compose exec -T db psql -v ON_ERROR_STOP=1 -U "$(POSTGRES_USER)" -d "$(POSTGRES_DB)" \
+			-f /docker-entrypoint-initdb.d/$$file.sql; \
+	done
 
 db-down: ## Stop PostgreSQL
 	docker compose down
 
 migrate: ## Apply migrations to the development database
-	uv run python manage.py migrate
+	$(AS_MIGRATOR) uv run python manage.py migrate
 
 run: ## Run the Django development server
-	uv run python manage.py runserver
+	$(AS_APP) uv run python manage.py runserver
 
-run-saas: ## Migrate, seed and serve the SaaS example at http://acme.saas.localhost:8000/
-	PYTHONPATH=examples/saas SAAS_POSTGRES_DB=tenant_plane_saas SAAS_BASE_DOMAIN=saas.localhost uv run python examples/saas/manage.py migrate
-	PYTHONPATH=examples/saas SAAS_POSTGRES_DB=tenant_plane_saas SAAS_BASE_DOMAIN=saas.localhost uv run python examples/saas/manage.py seed_demo
-	PYTHONPATH=examples/saas SAAS_POSTGRES_DB=tenant_plane_saas SAAS_BASE_DOMAIN=saas.localhost POSTGRES_USER="$(POSTGRES_APP_USER)" POSTGRES_PASSWORD="$(POSTGRES_APP_PASSWORD)" uv run python examples/saas/manage.py runserver
+seed-saas: ## Migrate and seed the SaaS example, and check its RLS as the application role
+	$(SAAS) $(AS_MIGRATOR) $(RUN) python examples/saas/manage.py migrate
+	$(SAAS) $(AS_APP) $(RUN) python examples/saas/manage.py seed_demo
+	$(SAAS) $(AS_APP) $(RUN) python examples/saas/manage.py tenant_plane_check_rls
+
+run-saas: seed-saas ## Seed and serve the SaaS example at http://acme.saas.localhost:8000/
+	$(SAAS) $(AS_APP) $(RUN) python examples/saas/manage.py runserver
 
 fmt: ## Format code with ruff
 	uv run ruff format

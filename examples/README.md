@@ -11,14 +11,18 @@ The minimal project used by the package's own tests lives in `tests/project/`.
 ## Running the SaaS example
 
 ```bash
-make db-up && make db-init   # once; creates tenant_plane_saas and grants the app role access
-make run-saas                # migrates/seeds as owner, serves as non-owner (RLS enforced)
+make db-up                   # once; creates tenant_plane_saas and the database roles
+make run-saas                # migrates as the migrator, seeds and serves as the app role (RLS enforced)
 ```
 
-`make run-saas` runs migrations and `seed_demo` as the owner role (`POSTGRES_USER`), then starts
-`runserver` as the non-owner role (`POSTGRES_APP_USER`) so PostgreSQL Row-Level Security is
-enforced live on every request. If you initialized the database before this change, re-run
-`make db-init` once to grant `POSTGRES_APP_USER` access to `tenant_plane_saas`.
+`make run-saas` runs migrations as the migrator (`POSTGRES_MIGRATOR_USER`), then `seed_demo` and
+`runserver` as the application role (`POSTGRES_APP_USER`), so PostgreSQL Row-Level Security is
+enforced live on every request. The superuser (`POSTGRES_USER`) is not involved. If your `.env`
+predates the migrator role, see [Local development](../README.md#local-development).
+
+`workspaces/migrations/0005_trim_document_titles.py` shows a data migration that works as the
+migrator: forced RLS applies to it too, so it goes through the tenants one at a time.
+`tests/test_data_migration.py` also shows the same update silently changing nothing without that.
 
 Open <http://acme.saas.localhost:8000/> (browsers resolve `*.localhost` to your machine), or log in
 directly with `django-allauth` at <http://acme.saas.localhost:8000/accounts/login/>. All seeded
