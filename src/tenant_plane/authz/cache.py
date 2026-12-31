@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -9,7 +9,10 @@ from django.core.cache import caches
 from django.db import router, transaction
 from django.db.models import Q
 
+from tenant_plane.authz.conditions import canonicalize_condition
 from tenant_plane.authz.models import RoleAssignment
+from tenant_plane.authz.policy import PolicyEffect, PolicyRuleSpec
+from tenant_plane.authz.registry import registry
 from tenant_plane.org.services.versions import get_grants_version
 from tenant_plane.tenancy.context import Context, current_context
 from tenant_plane.tenancy.models import TenantMismatchError
@@ -20,6 +23,14 @@ _group_audit_ctx: ContextVar[Context | None] = ContextVar(
 _suppress_group_m2m_audit: ContextVar[bool] = ContextVar(
     "tenant_plane_suppress_group_m2m_audit", default=False
 )
+
+
+@dataclass(frozen=True, slots=True)
+class CachedPolicyRule:
+    permission: str
+    effect: PolicyEffect
+    condition: dict[str, Any]
+    fields: frozenset[str] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +51,40 @@ class CachedGrant:
     source: str
     valid_lower_inc: bool = True
     valid_upper_inc: bool = False
+    role_name: str = ""
+    conditions: dict[str, Any] = field(default_factory=dict)
+    allowed_fields: frozenset[str] | None = None
+    policy_rules: tuple[CachedPolicyRule, ...] = ()
+
+
+def _cached_rules_for_role(role: Any) -> tuple[CachedPolicyRule, ...]:
+    raw_rules = getattr(role, "policy_rules", None)
+    parsed: list[CachedPolicyRule] = []
+    if raw_rules:
+        for item in raw_rules:
+            spec = PolicyRuleSpec.from_dict(item)
+            parsed.append(
+                CachedPolicyRule(
+                    permission=spec.permission,
+                    effect=spec.effect,
+                    condition=canonicalize_condition(spec.condition),
+                    fields=frozenset(spec.fields) if spec.fields is not None else None,
+                )
+            )
+        return tuple(parsed)
+    if getattr(role, "tenant_id", None) is None:
+        tmpl = registry.get_role_template(role.name)
+        if tmpl is not None and tmpl.rules:
+            for spec in tmpl.rules:
+                parsed.append(
+                    CachedPolicyRule(
+                        permission=spec.permission,
+                        effect=spec.effect,
+                        condition=canonicalize_condition(spec.condition),
+                        fields=frozenset(spec.fields) if spec.fields is not None else None,
+                    )
+                )
+    return tuple(parsed)
 
 
 def _cache_key(tenant_id: Any, grants_version: int, membership_id: Any) -> str:
@@ -82,6 +127,8 @@ def get_membership_grants(
         valid_lower_inc = bool(getattr(valid, "lower_inc", True))
         valid_upper_inc = bool(getattr(valid, "upper_inc", False))
         perm_codes = frozenset(p.code for p in assignment.role.permissions.all())
+        raw_conditions = getattr(assignment, "conditions", None) or {}
+        raw_allowed_fields = getattr(assignment, "allowed_fields", None)
         grants.append(
             CachedGrant(
                 assignment_id=assignment.pk,
@@ -100,6 +147,12 @@ def get_membership_grants(
                 source=assignment.source,
                 valid_lower_inc=valid_lower_inc,
                 valid_upper_inc=valid_upper_inc,
+                role_name=assignment.role.name,
+                conditions=canonicalize_condition(raw_conditions) if raw_conditions else {},
+                allowed_fields=(
+                    frozenset(raw_allowed_fields) if raw_allowed_fields is not None else None
+                ),
+                policy_rules=_cached_rules_for_role(assignment.role),
             )
         )
 

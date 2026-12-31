@@ -114,6 +114,8 @@ def _assert_actor_can_confer(
                 resource_type=assignment.resource_type,
                 resource_id=assignment.resource_id,
             ),
+            target_conditions=assignment.conditions,
+            target_allowed_fields=assignment.allowed_fields,
         )
         if authority_ends is not None and (ends is None or ends > authority_ends):
             raise GrantGovernanceError(

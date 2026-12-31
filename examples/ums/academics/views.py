@@ -106,17 +106,12 @@ def grade_update(request: HttpRequest, offering_id: int, enrollment_id: int) -> 
 @require_GET
 def enrollment_list(request: HttpRequest) -> HttpResponse:
     ctx = current_context()
+    # The declarative ABAC condition on academics.enrollment.read compiles directly to SQL here.
     qs = scope_queryset(
         ctx,
         "academics.enrollment.read",
         Enrollment.objects.select_related("offering", "unit").order_by("pk"),
     )
-    # scope_queryset does not evaluate Python predicates, so mirror the "own record only"
-    # predicate (_is_own_enrollment) in SQL; otherwise a unit-scoped grant would list everyone.
-    if ctx is not None and ctx.membership is not None:
-        qs = qs.filter(student=ctx.membership)
-    else:
-        qs = qs.none()
     return JsonResponse(
         {
             "enrollments": [

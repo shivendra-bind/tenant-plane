@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from datetime import datetime
 from typing import Any, cast
 
@@ -9,9 +9,22 @@ from django.db.backends.postgresql.psycopg_any import DateTimeTZRange
 from django.utils import timezone
 
 from tenant_plane.authz.backend import DefaultPolicyBackend
-from tenant_plane.authz.cache import get_membership_grants
-from tenant_plane.authz.evaluator import MAX_SPONSOR_DEPTH, _scope_covers, is_within_range
+from tenant_plane.authz.cache import CachedGrant, _cached_rules_for_role, get_membership_grants
+from tenant_plane.authz.conditions import (
+    ConditionError,
+    canonicalize_condition,
+    condition_uses_subject_ref,
+)
+from tenant_plane.authz.evaluator import (
+    MAX_SPONSOR_DEPTH,
+    _scope_covers,
+    check_membership,
+    check_namespace_enabled,
+    check_tenant,
+    is_within_range,
+)
 from tenant_plane.authz.models import AssignmentSource, Group, Role, RoleAssignment, ScopeType
+from tenant_plane.authz.policy import normalize_field_list
 from tenant_plane.authz.services.sod import GrantGovernanceError, check_sod_for_permissions
 from tenant_plane.authz.signals import assignment_granted, assignment_revoked
 from tenant_plane.authz.types import ResourceRef
@@ -64,6 +77,116 @@ def _target_resource_for_scope(
     raise GrantGovernanceError(f"Unknown scope_type: {scope_type!r}")
 
 
+def _canonical_role_rules_for_perm(
+    rules: tuple[Any, ...],
+    permission: str,
+) -> tuple[tuple[str, str, tuple[str, ...] | None], ...]:
+    """Deterministic comparable signature for a role's policy_rules on ``permission``."""
+    import json
+
+    items = [
+        (
+            r.effect,
+            json.dumps(r.condition, sort_keys=True),
+            tuple(sorted(r.fields)) if r.fields is not None else None,
+        )
+        for r in rules
+        if r.permission == permission
+    ]
+    items.sort(key=lambda t: (t[0], t[1], t[2] or ()))
+    return tuple(items)
+
+
+def _grant_dominates_restrictions(
+    grant: CachedGrant,
+    permission: str,
+    *,
+    target_conditions: dict[str, Any],
+    target_allowed_fields: frozenset[str] | None,
+    target_role_rules_sig: tuple[tuple[str, str, tuple[str, ...] | None], ...],
+) -> bool:
+    """Return True if ``grant`` is at least as permissive as the target assignment's restrictions.
+
+    Prevents privilege escalation: a granter holding only conditional, field-restricted, or
+    rule-restricted authority for ``permission`` cannot mint an unconditional or wider grant,
+    and cannot delegate a ``subject.*``-relative condition that would rebind to another subject.
+    """
+    if grant.conditions:
+        if condition_uses_subject_ref(grant.conditions):
+            return False
+        if grant.conditions != target_conditions:
+            return False
+    if grant.allowed_fields is not None and (
+        target_allowed_fields is None or not target_allowed_fields.issubset(grant.allowed_fields)
+    ):
+        return False
+    granter_rules_sig = _canonical_role_rules_for_perm(grant.policy_rules, permission)
+    return not (granter_rules_sig and granter_rules_sig != target_role_rules_sig)
+
+
+def evaluate_grant_coverage(
+    backend: DefaultPolicyBackend,
+    ctx: Context,
+    permission: str,
+    *,
+    scope_type: str,
+    unit: OrgUnit | None,
+    include_descendants: bool,
+    target_res: ResourceRef | None,
+    target_conditions: Mapping[str, Any] | None = None,
+    target_allowed_fields: Collection[str] | None = None,
+    target_role_rules: tuple[Any, ...] = (),
+) -> tuple[bool, list[CachedGrant]]:
+    """Verify actor context/namespace and return active covering grants without escalation."""
+    if check_tenant(ctx, target_res) is not None:
+        return (False, [])
+    now = backend.clock()
+    if check_membership(ctx, now) is not None:
+        return (False, [])
+    if check_namespace_enabled(ctx, permission, target_res) is not None:
+        return (False, [])
+
+    canon_cond = canonicalize_condition(target_conditions) if target_conditions else {}
+    target_fields_set = (
+        frozenset(target_allowed_fields) if target_allowed_fields is not None else None
+    )
+    target_rules_sig = _canonical_role_rules_for_perm(target_role_rules, permission)
+
+    grants = get_membership_grants(
+        ctx.tenant,
+        ctx.membership,
+        cache_backend=backend.cache_backend,
+    )
+    covering = [
+        grant
+        for grant in grants
+        if grant.revoked_at is None
+        and permission in grant.permissions
+        and is_within_range(
+            now,
+            grant.valid_lower,
+            grant.valid_upper,
+            lower_inc=grant.valid_lower_inc,
+            upper_inc=grant.valid_upper_inc,
+        )
+        and _grant_covers(
+            grant,
+            scope_type=scope_type,
+            unit=unit,
+            include_descendants=include_descendants,
+            target_res=target_res,
+        )
+        and _grant_dominates_restrictions(
+            grant,
+            permission,
+            target_conditions=canon_cond,
+            target_allowed_fields=target_fields_set,
+            target_role_rules_sig=target_rules_sig,
+        )
+    ]
+    return (bool(covering), covering)
+
+
 def _granter_covers_scope(
     backend: DefaultPolicyBackend,
     ctx: Context,
@@ -73,40 +196,23 @@ def _granter_covers_scope(
     unit: OrgUnit | None,
     include_descendants: bool,
     target_res: ResourceRef | None,
+    target_conditions: Mapping[str, Any] | None = None,
+    target_allowed_fields: Collection[str] | None = None,
+    target_role_rules: tuple[Any, ...] = (),
 ) -> bool:
-    if not backend.evaluate(ctx, permission, target_res).allowed:
-        return False
-
-    if scope_type == ScopeType.UNIT and include_descendants:
-        if unit is None:
-            return False
-        now = backend.clock()
-        grants = get_membership_grants(
-            ctx.tenant,
-            ctx.membership,
-            cache_backend=backend.cache_backend,
-        )
-        for grant in grants:
-            if grant.revoked_at is not None or permission not in grant.permissions:
-                continue
-            if not is_within_range(
-                now,
-                grant.valid_lower,
-                grant.valid_upper,
-                lower_inc=grant.valid_lower_inc,
-                upper_inc=grant.valid_upper_inc,
-            ):
-                continue
-            if grant.scope_type == ScopeType.TENANT and grant.tenant_wide:
-                return True
-            if grant.scope_type == ScopeType.UNIT and grant.include_descendants:
-                if grant.unit_id == unit.pk:
-                    return True
-                if grant.unit_path and unit.path and unit.path.startswith(f"{grant.unit_path}."):
-                    return True
-        return False
-
-    return True
+    ok, _ = evaluate_grant_coverage(
+        backend,
+        ctx,
+        permission,
+        scope_type=scope_type,
+        unit=unit,
+        include_descendants=include_descendants,
+        target_res=target_res,
+        target_conditions=target_conditions,
+        target_allowed_fields=target_allowed_fields,
+        target_role_rules=target_role_rules,
+    )
+    return ok
 
 
 def _grant_covers(
@@ -142,6 +248,9 @@ def authority_upper_bound(
     unit: OrgUnit | None,
     include_descendants: bool,
     target_res: ResourceRef | None,
+    target_conditions: Mapping[str, Any] | None = None,
+    target_allowed_fields: Collection[str] | None = None,
+    target_role_rules: tuple[Any, ...] = (),
 ) -> datetime | None:
     """Latest instant at which the actor still holds every permission for the target scope.
 
@@ -151,8 +260,17 @@ def authority_upper_bound(
     """
     now = backend.clock()
     grants = get_membership_grants(ctx.tenant, ctx.membership, cache_backend=backend.cache_backend)
+    canon_cond = canonicalize_condition(target_conditions) if target_conditions else {}
+    target_fields_set = (
+        frozenset(target_allowed_fields) if target_allowed_fields is not None else None
+    )
     bounds: list[datetime] = []
+    meta_perms = {ASSIGN_PERMISSION, "tenant_plane.delegation.invite"}
     for permission in permissions:
+        is_meta_perm = permission in meta_perms
+        target_sig = (
+            () if is_meta_perm else _canonical_role_rules_for_perm(target_role_rules, permission)
+        )
         uppers: list[datetime | None] = [
             g.valid_upper
             for g in grants
@@ -172,8 +290,21 @@ def authority_upper_bound(
                 include_descendants=include_descendants,
                 target_res=target_res,
             )
+            and (
+                is_meta_perm
+                or _grant_dominates_restrictions(
+                    g,
+                    permission,
+                    target_conditions=canon_cond,
+                    target_allowed_fields=target_fields_set,
+                    target_role_rules_sig=target_sig,
+                )
+            )
         ]
-        if uppers and all(u is not None for u in uppers):
+        if not uppers:
+            # Fail closed: never treat missing authority as open-ended.
+            bounds.append(now)
+        elif all(u is not None for u in uppers):
             bounds.append(max(u for u in uppers if u is not None))
     current: Any = ctx.membership
     seen_ids: set[Any] = set()
@@ -218,6 +349,8 @@ def assert_can_grant(
     unit: OrgUnit | None,
     include_descendants: bool,
     target_res: ResourceRef | None,
+    target_conditions: Mapping[str, Any] | None = None,
+    target_allowed_fields: Collection[str] | None = None,
 ) -> datetime | None:
     """Raise unless the actor may confer ``role`` at this scope.
 
@@ -247,8 +380,15 @@ def assert_can_grant(
         if perm.code not in max_delegable_codes:
             raise GrantGovernanceError(f"Permission {perm.code!r} exceeds role's max_delegable set")
 
-    # 3. Granter must hold every permission in the role covering the target scope, and each
+    # 3. Granter must hold every permission in the role covering the target scope (without
+    # escalating past their own conditions, allowed_fields, or role policy_rules), and each
     # permission must be within the max_delegable set of a covering granter role.
+    target_role_rules = _cached_rules_for_role(role)
+    canon_cond = canonicalize_condition(target_conditions) if target_conditions else {}
+    target_fields_set = (
+        frozenset(target_allowed_fields) if target_allowed_fields is not None else None
+    )
+
     now = backend.clock()
     grants = get_membership_grants(
         ctx.tenant,
@@ -284,7 +424,7 @@ def assert_can_grant(
                 p.code for p in granter_role.max_delegable.all()
             )
     for perm in role_perms:
-        if not _granter_covers_scope(
+        ok, perm_covering = evaluate_grant_coverage(
             backend,
             ctx,
             perm.code,
@@ -292,14 +432,17 @@ def assert_can_grant(
             unit=unit,
             include_descendants=include_descendants,
             target_res=target_res,
-        ):
+            target_conditions=canon_cond,
+            target_allowed_fields=target_fields_set,
+            target_role_rules=target_role_rules,
+        )
+        if not ok:
             raise GrantGovernanceError(
-                f"Granter does not hold permission {perm.code!r} for the target scope"
+                f"Granter does not hold permission {perm.code!r} for the target scope "
+                "and restrictions"
             )
         if not any(
-            perm.code in g.permissions
-            and perm.code in granter_max_delegable.get(g.role_id, frozenset())
-            for g in covering_grants
+            perm.code in granter_max_delegable.get(g.role_id, frozenset()) for g in perm_covering
         ):
             raise GrantGovernanceError(
                 f"Permission {perm.code!r} exceeds granter roles' max_delegable set"
@@ -313,6 +456,9 @@ def assert_can_grant(
         unit=unit,
         include_descendants=include_descendants,
         target_res=target_res,
+        target_conditions=canon_cond,
+        target_allowed_fields=target_fields_set,
+        target_role_rules=target_role_rules,
     )
 
 
@@ -330,7 +476,8 @@ def grant_role(
     resource_id: str = "",
     valid: Any = None,
     source: str = AssignmentSource.DIRECT,
-    conditions: dict[str, Any] | None = None,
+    conditions: Mapping[str, Any] | None = None,
+    allowed_fields: Collection[str] | None = None,
     clock: Callable[[], datetime] = timezone.now,
     cache_backend: Any = None,
 ) -> RoleAssignment:
@@ -374,6 +521,12 @@ def grant_role(
     if scope_type == ScopeType.TENANT and not role.tenant_wide:
         raise GrantGovernanceError("Tenant-wide scope requires a role with tenant_wide=True")
 
+    try:
+        canonical_conditions = canonicalize_condition(conditions) if conditions else {}
+        norm_fields = normalize_field_list(allowed_fields, context_label="allowed_fields")
+    except ConditionError as exc:
+        raise GrantGovernanceError(str(exc)) from exc
+
     # Serialize concurrent grant/revoke operations involving the granter's membership.
     _lock_memberships(ctx.membership.pk)
     ctx.membership.refresh_from_db()
@@ -395,6 +548,8 @@ def grant_role(
         unit=unit,
         include_descendants=include_descendants,
         target_res=target_res,
+        target_conditions=canonical_conditions,
+        target_allowed_fields=norm_fields,
     )
     role_perms = list(role.permissions.all())
     now = backend.clock()
@@ -435,7 +590,8 @@ def grant_role(
         valid=effective_valid,
         source=source,
         granted_by=ctx.membership,
-        conditions=conditions or {},
+        conditions=canonical_conditions,
+        allowed_fields=list(norm_fields) if norm_fields is not None else None,
     )
     assignment_granted.send(
         sender=RoleAssignment,

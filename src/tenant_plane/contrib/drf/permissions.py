@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
+from django.core.exceptions import ValidationError
 from rest_framework.generics import GenericAPIView
 from rest_framework.mixins import DestroyModelMixin, RetrieveModelMixin, UpdateModelMixin
 from rest_framework.permissions import SAFE_METHODS, BasePermission
 from rest_framework.request import Request
 from rest_framework.views import APIView
 
-from tenant_plane.api import check, current_context
+from tenant_plane.api import OrgUnit, ResourceRef, check, current_context, has_any_grant
 from tenant_plane.tenancy.context import Context
 
 _OBJECT_ACTIONS = frozenset({"retrieve", "update", "partial_update", "destroy"})
@@ -69,6 +71,60 @@ def _has_tenant_filter_backend(view: Any) -> bool:
     )
 
 
+def _uses_tenant_serializer_mixin(view: Any) -> bool:
+    if not isinstance(view, GenericAPIView):
+        return False
+    from tenant_plane.contrib.drf.serializers import TenantPlaneSerializerMixin
+
+    cls = getattr(view, "serializer_class", None)
+    if isinstance(cls, type) and issubclass(cls, TenantPlaneSerializerMixin):
+        return True
+    get_cls = getattr(view, "get_serializer_class", None)
+    if callable(get_cls):
+        try:
+            resolved = get_cls()
+        except (AssertionError, AttributeError, TypeError):
+            return False
+        return isinstance(resolved, type) and issubclass(resolved, TenantPlaneSerializerMixin)
+    return False
+
+
+def _unit_resource_from_request(
+    request: Request,
+    view: APIView,
+    ctx: Context,
+    unit_field: str,
+) -> ResourceRef | None:
+    data = getattr(request, "data", None)
+    if not isinstance(data, Mapping):
+        return None
+    raw_unit_id = data.get(unit_field)
+    if raw_unit_id in (None, "") or isinstance(raw_unit_id, bool):
+        return None
+    try:
+        unit = OrgUnit._base_manager.filter(pk=raw_unit_id, tenant_id=ctx.tenant.pk).first()
+    except (ValueError, TypeError, ValidationError):
+        return None
+    if unit is None:
+        return None
+    model = getattr(getattr(view, "queryset", None), "model", None)
+    if model is None:
+        ser_cls = getattr(view, "serializer_class", None)
+        model = getattr(getattr(ser_cls, "Meta", None), "model", None)
+    r_type = (
+        getattr(model, "resource_type", None) or model._meta.model_name
+        if model is not None
+        else "orgunit"
+    )
+    return ResourceRef(
+        type=str(r_type),
+        id=None,
+        tenant_id=ctx.tenant.pk,
+        unit_id=unit.pk,
+        unit_path=unit.path,
+    )
+
+
 class TenantPlanePermission(BasePermission):
     """Delegates to ``tenant_plane.check``. Default deny.
 
@@ -96,8 +152,21 @@ class TenantPlanePermission(BasePermission):
         if request.method in SAFE_METHODS and _has_tenant_filter_backend(view):
             return True  # rows narrowed by the filter backend
         getter = getattr(view, "get_permission_resource", None)
-        resource = getter(request) if callable(getter) else None
-        return check(ctx, code, resource).allowed
+        if callable(getter):
+            resource = getter(request)
+            return check(ctx, code, resource).allowed
+        if request.method == "POST" and (
+            getattr(view, "defer_create_check_to_serializer", False)
+            or _uses_tenant_serializer_mixin(view)
+        ):
+            return has_any_grant(ctx, code)
+        unit_field = getattr(view, "permission_unit_field", None)
+        if isinstance(unit_field, str) and unit_field:
+            unit_res = _unit_resource_from_request(request, view, ctx, unit_field)
+            if unit_res is None:
+                return False
+            return check(ctx, code, unit_res).allowed
+        return check(ctx, code, None).allowed
 
     def has_object_permission(self, request: Request, view: APIView, obj: Any) -> bool:
         ctx = active_context(request)

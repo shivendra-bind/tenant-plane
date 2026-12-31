@@ -9,7 +9,7 @@ from django.utils import timezone
 
 from tenant_plane import conf
 from tenant_plane.authz.backend import DefaultPolicyBackend
-from tenant_plane.authz.cache import CachedGrant, get_membership_grants
+from tenant_plane.authz.cache import CachedGrant, _cached_rules_for_role, get_membership_grants
 from tenant_plane.authz.evaluator import (
     MAX_SPONSOR_DEPTH,
     _is_membership_active,
@@ -26,6 +26,7 @@ from tenant_plane.authz.services.grants import (
     _lock_memberships,
     authority_upper_bound,
     clamp_valid,
+    evaluate_grant_coverage,
 )
 from tenant_plane.authz.services.sod import check_sod_for_permissions
 from tenant_plane.authz.signals import assignment_granted, assignment_revoked
@@ -134,36 +135,19 @@ def _actor_covers_scope(
     unit: OrgUnit,
     include_descendants: bool,
     target_res: ResourceRef,
+    target_role_rules: tuple[Any, ...] = (),
 ) -> bool:
-    if not backend.evaluate(ctx, permission, target_res).allowed:
-        return False
-    if scope_type == ScopeType.UNIT and include_descendants:
-        now = backend.clock()
-        grants = get_membership_grants(
-            ctx.tenant,
-            ctx.membership,
-            cache_backend=backend.cache_backend,
-        )
-        return any(
-            grant.revoked_at is None
-            and permission in grant.permissions
-            and is_within_range(
-                now,
-                grant.valid_lower,
-                grant.valid_upper,
-                lower_inc=grant.valid_lower_inc,
-                upper_inc=grant.valid_upper_inc,
-            )
-            and _grant_covers_target(
-                grant,
-                scope_type=scope_type,
-                unit=unit,
-                include_descendants=True,
-                target_res=target_res,
-            )
-            for grant in grants
-        )
-    return True
+    ok, _ = evaluate_grant_coverage(
+        backend,
+        ctx,
+        permission,
+        scope_type=scope_type,
+        unit=unit,
+        include_descendants=include_descendants,
+        target_res=target_res,
+        target_role_rules=target_role_rules,
+    )
+    return ok
 
 
 def _validate_inviter_delegable_permissions(
@@ -215,10 +199,11 @@ def _validate_inviter_delegable_permissions(
                 p.code for p in inviter_role.max_delegable.all()
             )
 
+    target_role_rules = _cached_rules_for_role(role)
     for perm in role_perms:
         if not perm.delegable:
             raise DelegationGovernanceError(f"Permission {perm.code!r} is not delegable")
-        if not _actor_covers_scope(
+        ok, perm_covering = evaluate_grant_coverage(
             backend,
             ctx,
             perm.code,
@@ -226,14 +211,15 @@ def _validate_inviter_delegable_permissions(
             unit=host_unit,
             include_descendants=include_descendants,
             target_res=target_res,
-        ):
+            target_role_rules=target_role_rules,
+        )
+        if not ok:
             raise DelegationGovernanceError(
                 f"Inviter does not hold permission {perm.code!r} for the target scope"
             )
         if not any(
-            perm.code in grant.permissions
-            and perm.code in role_max_delegable.get(grant.role_id, frozenset())
-            for grant in covering_grants
+            perm.code in role_max_delegable.get(grant.role_id, frozenset())
+            for grant in perm_covering
         ):
             raise DelegationGovernanceError(
                 f"Permission {perm.code!r} exceeds inviter roles' max_delegable set"
@@ -260,6 +246,7 @@ def _clamp_to_authority(
         unit=host_unit,
         include_descendants=include_descendants,
         target_res=target_res,
+        target_role_rules=_cached_rules_for_role(role),
     )
     clamped = clamp_valid(valid, upper)
     if getattr(clamped, "isempty", False):

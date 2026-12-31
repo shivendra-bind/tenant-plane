@@ -86,6 +86,7 @@ class Role(models.Model):
         related_name="delegable_in_roles",
     )
     tenant_wide = models.BooleanField(default=False)
+    policy_rules = models.JSONField(default=list, blank=True)
 
     class Meta:
         db_table = "tenant_plane_authz_role"
@@ -101,6 +102,26 @@ class Role(models.Model):
                 name="tenant_plane_authz_role_system_name_uniq",
             ),
         ]
+
+    def clean(self) -> None:
+        super().clean()
+        if self.policy_rules:
+            from tenant_plane.authz.conditions import ConditionError
+            from tenant_plane.authz.policy import validate_policy_rules_json
+
+            try:
+                self.policy_rules = validate_policy_rules_json(self.policy_rules)
+            except ConditionError as exc:
+                raise ValidationError({"policy_rules": str(exc)}) from exc
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        if self.policy_rules is None:
+            self.policy_rules = []
+        if self.policy_rules:
+            from tenant_plane.authz.policy import validate_policy_rules_json
+
+            self.policy_rules = validate_policy_rules_json(self.policy_rules)
+        super().save(*args, **kwargs)
 
     def __str__(self) -> str:
         return self.name
@@ -290,13 +311,38 @@ class RoleAssignment(TenantScopedModel):
     )
     revoked_at = models.DateTimeField(null=True, blank=True)
     conditions = models.JSONField(default=dict, blank=True)
+    allowed_fields = models.JSONField(null=True, blank=True, default=None)
 
     def clean(self) -> None:
         super().clean()
         if self.valid is None or self.valid.isempty:
             raise ValidationError({"valid": "valid must be a non-empty range."})
+        from tenant_plane.authz.conditions import ConditionError, canonicalize_condition
+        from tenant_plane.authz.policy import normalize_field_list
+
+        if self.conditions:
+            try:
+                self.conditions = canonicalize_condition(self.conditions)
+            except ConditionError as exc:
+                raise ValidationError({"conditions": str(exc)}) from exc
+        if self.allowed_fields is not None:
+            try:
+                norm = normalize_field_list(self.allowed_fields, context_label="allowed_fields")
+                self.allowed_fields = list(norm) if norm is not None else None
+            except ConditionError as exc:
+                raise ValidationError({"allowed_fields": str(exc)}) from exc
 
     def save(self, *args: Any, **kwargs: Any) -> None:
+        from tenant_plane.authz.conditions import canonicalize_condition
+        from tenant_plane.authz.policy import normalize_field_list
+
+        if self.conditions is None:
+            self.conditions = {}
+        elif self.conditions:
+            self.conditions = canonicalize_condition(self.conditions)
+        if self.allowed_fields is not None:
+            norm = normalize_field_list(self.allowed_fields, context_label="allowed_fields")
+            self.allowed_fields = list(norm) if norm is not None else None
         tenant_id = self.tenant_id or getattr(getattr(self, "tenant", None), "pk", None)
         if tenant_id is None:
             ctx = current_context()

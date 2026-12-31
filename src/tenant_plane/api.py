@@ -5,7 +5,19 @@ Everything not re-exported here is private and may change without notice.
 
 from tenant_plane.audit.models import ChangeLog, DecisionLog
 from tenant_plane.audit.writers import flush_audit_buffers
-from tenant_plane.authz.backend import check, scope_queryset
+from tenant_plane.authz.ability import AuthorizationError, PermissionSet, permissions_for
+from tenant_plane.authz.backend import (
+    check,
+    has_any_grant,
+    permitted_fields,
+    pick_permitted_fields,
+    scope_queryset,
+)
+from tenant_plane.authz.conditions import (
+    ConditionError,
+    canonicalize_condition,
+    validate_condition,
+)
 from tenant_plane.authz.models import (
     AssignmentSource,
     Group,
@@ -17,11 +29,13 @@ from tenant_plane.authz.models import (
     ScopeType,
     SoDScopeMode,
 )
+from tenant_plane.authz.policy import PolicyBuilder, PolicyRuleSpec, ResourceSpec
 from tenant_plane.authz.registry import (
     PermissionConflictSpec,
     PermissionSpec,
     RoleTemplateSpec,
     registry,
+    sync_permissions,
 )
 from tenant_plane.authz.rules import GroupRuleError
 from tenant_plane.authz.services import (
@@ -29,10 +43,13 @@ from tenant_plane.authz.services import (
     GroupSyncResult,
     SeparationOfDutiesError,
     add_group_member,
+    authorize,
     create_group,
     create_sod_rule,
     delete_sod_rule,
     grant_role,
+    prepare_create,
+    prepare_update,
     remove_group_member,
     revoke_assignment,
     sync_group,
@@ -101,7 +118,9 @@ __all__ = [
     "AbstractTenant",
     "AddTenantUnitConstraints",
     "AssignmentSource",
+    "AuthorizationError",
     "ChangeLog",
+    "ConditionError",
     "Context",
     "Decision",
     "DecisionLog",
@@ -121,9 +140,13 @@ __all__ = [
     "Permission",
     "PermissionConflict",
     "PermissionConflictSpec",
+    "PermissionSet",
     "PermissionSpec",
     "PolicyBackend",
+    "PolicyBuilder",
+    "PolicyRuleSpec",
     "ResourceRef",
+    "ResourceSpec",
     "Role",
     "RoleAssignment",
     "RoleTemplateSpec",
@@ -139,6 +162,8 @@ __all__ = [
     "approve_home",
     "assignment_granted",
     "assignment_revoked",
+    "authorize",
+    "canonicalize_condition",
     "check",
     "context",
     "create_group",
@@ -157,6 +182,7 @@ __all__ = [
     "group_membership_changed",
     "group_rule_updated",
     "group_synced",
+    "has_any_grant",
     "invitation_accepted",
     "invitation_created",
     "invitation_declined",
@@ -166,6 +192,11 @@ __all__ = [
     "invite",
     "membership_status_changed",
     "move_unit",
+    "permissions_for",
+    "permitted_fields",
+    "pick_permitted_fields",
+    "prepare_create",
+    "prepare_update",
     "registry",
     "remove_group_member",
     "request_id_scope",
@@ -178,7 +209,9 @@ __all__ = [
     "sod_rule_created",
     "sod_rule_deleted",
     "sync_group",
+    "sync_permissions",
     "sync_tenant_groups",
     "unit_moved",
     "update_group_rule",
+    "validate_condition",
 ]

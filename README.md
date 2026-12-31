@@ -118,7 +118,16 @@ Check every detail and write path, and narrow every list:
 
 ```python
 from django.core.exceptions import PermissionDenied
-from tenant_plane.api import check, current_context, scope_queryset
+from tenant_plane.api import (
+    PolicyBuilder,
+    ResourceSpec,
+    check,
+    current_context,
+    permissions_for,
+    prepare_create,
+    prepare_update,
+    scope_queryset,
+)
 
 
 def project_list(request):
@@ -132,6 +141,14 @@ def project_detail(request, pk):
         raise PermissionDenied
     ...
 ```
+
+Declarative ABAC conditions (`conditions={...}`, `RoleAssignment.conditions`, and
+`PolicyBuilder` rules with `allow`/`deny`, `fields`, `subject.*`, and `env.*` attributes)
+compile to both in-memory `check()` / `permitted_fields()` / `pick_permitted_fields()` and
+SQL `scope_queryset()`. Use `permissions_for()` for silent UI/field capability probes,
+`prepare_create()` / `prepare_update()` for service-layer enforcement, and
+`TenantPlaneSerializerMixin` in `tenant_plane.contrib.drf` for DRF field stripping/redaction
+and unit-scoped mutations.
 
 Nothing is allowed until a membership holds a role. For the first one, in a
 setup script or data migration:

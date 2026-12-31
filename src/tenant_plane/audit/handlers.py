@@ -107,6 +107,7 @@ def handle_assignment_granted(
     if not conf.get("AUDIT_ENABLED"):
         return
     membership = getattr(ctx, "membership", None) if ctx is not None else None
+    raw_allowed_fields = getattr(assignment, "allowed_fields", None)
     record: dict[str, Any] = {
         "event_type": "assignment.granted",
         "tenant_id": _str_id(getattr(assignment, "tenant_id", None)),
@@ -123,6 +124,10 @@ def handle_assignment_granted(
             "resource_type": str(getattr(assignment, "resource_type", "")),
             "resource_id": str(getattr(assignment, "resource_id", "")),
             "source": str(getattr(assignment, "source", "")),
+            "conditions": dict(getattr(assignment, "conditions", None) or {}),
+            "allowed_fields": (
+                list(raw_allowed_fields) if raw_allowed_fields is not None else None
+            ),
         },
     }
     get_audit_writer().write_change(record)
