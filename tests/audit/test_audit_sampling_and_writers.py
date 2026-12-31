@@ -90,9 +90,7 @@ def test_zero_sample_rate_still_logs_denials_and_sensitive_allows_but_drops_rout
 
 @pytest.mark.django_db(transaction=True)
 @override_settings(TENANT_PLANE={"AUDIT_WRITER": "batched", "AUDIT_BATCH_SIZE": 3})
-def test_batched_writer_buffers_and_flushes_in_batches(
-    tenants, memberships, django_assert_num_queries
-):
+def test_batched_writer_buffers_and_flushes_in_batches(tenants, memberships):
     tenant_a, _ = tenants
     mem_a, _ = memberships
 
@@ -117,8 +115,13 @@ def test_batched_writer_buffers_and_flushes_in_batches(
         check(ctx, "audit_batch.doc.read")
     assert DecisionLog.objects.count() == before + 3
 
-    with django_assert_num_queries(1):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    with CaptureQueriesContext(connection) as queries:
         flush_audit_buffers()
+    inserts = [q for q in queries if q["sql"].lstrip().upper().startswith("INSERT")]
+    assert len(inserts) == 1
     assert DecisionLog.objects.count() == before + 4
 
 

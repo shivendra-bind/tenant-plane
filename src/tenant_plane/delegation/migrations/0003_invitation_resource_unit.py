@@ -4,6 +4,8 @@ import django.db.models.deletion
 from django.conf import settings
 from django.db import migrations, models
 
+from tenant_plane.authz.models import check_constraint
+
 
 class Migration(migrations.Migration):
     dependencies = [  # noqa: RUF012
@@ -32,7 +34,7 @@ class Migration(migrations.Migration):
         ),
         migrations.AddConstraint(
             model_name="invitation",
-            constraint=models.CheckConstraint(
+            constraint=check_constraint(
                 condition=models.Q(
                     models.Q(
                         ("scope_type", "unit"),
