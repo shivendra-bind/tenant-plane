@@ -1,17 +1,8 @@
-"""Permission, role template, and predicate registration for the UMS academics app."""
+"""Permission, role template, and declarative ABAC condition registration for UMS academics."""
 
 from __future__ import annotations
 
-from typing import Any
-
-from tenant_plane.api import PermissionSpec, RoleTemplateSpec, registry
-
-
-def _is_own_enrollment(ctx: Any, resource: Any) -> bool:
-    """Narrow ``academics.enrollment.read`` so a student may only read their own record."""
-    if ctx is None or ctx.membership is None or resource is None or resource.obj is None:
-        return False
-    return bool(getattr(resource.obj, "student_id", None) == ctx.membership.pk)
+from tenant_plane.api import PermissionSpec, ResourceSpec, RoleTemplateSpec, registry
 
 
 def register_academics_permissions() -> None:
@@ -46,6 +37,13 @@ def register_academics_permissions() -> None:
                 description="View a student's own enrollment and grade record.",
             ),
         ),
+        resources=(
+            ResourceSpec(
+                resource_type="enrollment",
+                condition_fields=("student_id", "offering_id"),
+                data_fields=("id", "offering_id", "student_id", "grade"),
+            ),
+        ),
         role_templates={
             "academics.instructor": RoleTemplateSpec(
                 name="academics.instructor",
@@ -75,7 +73,8 @@ def register_academics_permissions() -> None:
                 max_delegable=(),
             ),
         },
-        predicates={
-            "academics.enrollment.read": _is_own_enrollment,
+        conditions={
+            # Single source of truth: enforced in both check() and SQL scope_queryset().
+            "academics.enrollment.read": {"student_id": {"$ref": "subject.membership_id"}},
         },
     )

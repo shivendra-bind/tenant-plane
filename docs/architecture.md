@@ -197,10 +197,21 @@ The **active context** is `(user, tenant, membership)`.
 ### 7.1 API
 
 ```python
-tenant_plane.check(ctx, "ns.resource.action", resource=ResourceRef(...)) -> Decision
-tenant_plane.scope_queryset(ctx, "ns.resource.read", queryset)  # list views
-tenant_plane.registry.register(namespace=..., permissions=[...],
-                               role_templates={...}, predicates={...})
+tenant_plane.check(ctx, "ns.resource.action", resource=ResourceRef(...), field=None) -> Decision
+tenant_plane.scope_queryset(ctx, "ns.resource.read", queryset)  # list views (compiles ABAC to SQL)
+tenant_plane.permitted_fields(ctx, "ns.resource.read", resource=...)  # None | frozenset[str]
+tenant_plane.pick_permitted_fields(ctx, "ns.resource.update", data, resource=...)
+tenant_plane.permissions_for(ctx)  # bound PermissionSet (.can, .can_any, .authorize, ...)
+tenant_plane.prepare_create(ctx, "ns.resource.create", Model, data, defaults=...)
+tenant_plane.prepare_update(ctx, "ns.resource.update", instance, data)
+tenant_plane.registry.register(
+    namespace=...,
+    permissions=[...],
+    resources=[ResourceSpec(...)],
+    role_templates={...},
+    conditions={...},
+    predicates={...},
+)
 ```
 
 Host apps only call these functions with permission codes. They never inspect role names or `is_staff`.
@@ -212,18 +223,19 @@ Any failing step denies:
 1. **Tenant:** `resource.tenant == ctx.tenant`. There is no bypass path.
 2. **Membership:** active, not revoked, `now` within `[valid_from, valid_to)`. For a sponsored membership, the sponsor must also be active.
 3. **Namespace enabled** (optional hook): a host-supplied callable decides whether a feature or namespace is enabled for the tenant or unit.
-4. **Assignment match:** among the membership's valid assignments (direct and via groups), find one where `now` is inside `valid`, the role includes the permission, and the scope covers the resource:
-   - unit scope: the resource's unit equals the scope unit, or is a descendant and `include_descendants` is set;
-   - resource scope: exact `ResourceRef` match;
-   - tenant scope: allowed only for flagged roles.
-5. **Predicate (optional):** a host-registered function for resource-state rules, such as "only when status is approved" or "only own records". It can narrow an allow. It can never turn a deny into an allow.
+4. **Assignment + ABAC + field match (with backtracking across grants):** among the membership's valid assignments (direct and via groups), find one where `now` is inside `valid`, the role includes the permission, the scope covers the resource (unit/subtree, resource, or tenant-wide), `RoleAssignment.conditions` match, `RoleAssignment.allowed_fields` permits `field` (if requested), and any `Role.policy_rules` (`allow` / `deny` rules with declarative conditions and field masks) permit `(resource, field)`.
+5. **Global declarative condition & optional Python predicate:** a host-registered declarative `conditions` AST (which also compiles into `scope_queryset()` SQL) and/or Python `predicates` callable. Both can only narrow an allow into a deny; neither can turn a deny into an allow.
 6. **Audit** the decision. Sensitive permissions and denials are always logged. Routine allows can be sampled.
 
 `PolicyBackend` is the protocol behind `check()` and `scope_queryset()`. The default implementation follows the steps above. Replacing it (for example with OpenFGA) does not change host-app code. In 0.x, `POLICY_BACKEND` governs `check()` and `scope_queryset()` only; grant governance (`authz.services`) and delegation (`delegation.services`) use the built-in RBAC engine (`DefaultPolicyBackend` and `RoleAssignment`).
 
 ### 7.3 List filtering
 
-`scope_queryset` resolves the matching assignments into unit-path prefixes plus explicit resource ids and returns a single `Q`. List endpoints must use it. Per-row checks are for detail and write paths only.
+A condition predicate that cannot be decided (a `$ref` that resolves to nothing, or a value that does not fit the column) counts as "no" in a rule that gives access and "yes" in a rule that denies it, with or without `not`. Operands are converted to the column's type first, so `check` and `scope_queryset` compare the same values. `$lt`/`$gt` on text order by character code, not by the database locale; an index serves them only if it uses `COLLATE "C"`. Foreign keys may be named either way (`unit` or `unit_id`).
+
+`prepare_create`, `prepare_update` and the DRF `TenantPlaneSerializerMixin` evaluate rules on the values that would be stored. They drop fields the member may not write, refuse related rows of another tenant with `AuthorizationError`, and the two service helpers raise Django's `ValidationError` for a value that does not fit its field. In DRF, creates are checked by the serializer automatically only while the view keeps DRF's own `create` and `perform_create`; a view that overrides either sets `defer_create_check_to_serializer = True`, or needs a grant that covers the whole tenant.
+
+`scope_queryset` compiles matching assignments' scope bounds (unit-path prefixes, exact unit ids, explicit resource ids) AND declarative ABAC conditions (`RoleAssignment.conditions`, `Role.policy_rules` allow and row-level deny rules, and permission-level `conditions`) into a single Django `Q` with partial evaluation of `env.*`/`subject.*` attributes and exact PostgreSQL `NULL` parity. List endpoints must use it. Per-row checks are for detail and write paths only.
 
 ### 7.4 Caching
 

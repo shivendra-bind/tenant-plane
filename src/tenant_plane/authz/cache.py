@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import logging
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -9,10 +10,17 @@ from django.core.cache import caches
 from django.db import router, transaction
 from django.db.models import Q
 
+from tenant_plane.authz.conditions import ConditionError, canonicalize_condition
 from tenant_plane.authz.models import RoleAssignment
+from tenant_plane.authz.policy import PolicyEffect, PolicyRuleSpec
+from tenant_plane.authz.registry import registry
 from tenant_plane.org.services.versions import get_grants_version
 from tenant_plane.tenancy.context import Context, current_context
 from tenant_plane.tenancy.models import TenantMismatchError
+
+logger = logging.getLogger(__name__)
+
+_CACHE_SCHEMA_VERSION = "v2"
 
 _group_audit_ctx: ContextVar[Context | None] = ContextVar(
     "tenant_plane_group_audit_ctx", default=None
@@ -20,6 +28,14 @@ _group_audit_ctx: ContextVar[Context | None] = ContextVar(
 _suppress_group_m2m_audit: ContextVar[bool] = ContextVar(
     "tenant_plane_suppress_group_m2m_audit", default=False
 )
+
+
+@dataclass(frozen=True, slots=True)
+class CachedPolicyRule:
+    permission: str
+    effect: PolicyEffect
+    condition: dict[str, Any]
+    fields: frozenset[str] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,10 +56,46 @@ class CachedGrant:
     source: str
     valid_lower_inc: bool = True
     valid_upper_inc: bool = False
+    role_name: str = ""
+    conditions: dict[str, Any] = field(default_factory=dict)
+    allowed_fields: frozenset[str] | None = None
+    policy_rules: tuple[CachedPolicyRule, ...] = ()
+
+
+def _cached_rules_for_role(role: Any) -> tuple[CachedPolicyRule, ...]:
+    raw_rules = getattr(role, "policy_rules", None)
+    parsed: list[CachedPolicyRule] = []
+    if raw_rules:
+        for item in raw_rules:
+            spec = PolicyRuleSpec.from_dict(item)
+            parsed.append(
+                CachedPolicyRule(
+                    permission=spec.permission,
+                    effect=spec.effect,
+                    condition=canonicalize_condition(spec.condition),
+                    fields=frozenset(spec.fields) if spec.fields is not None else None,
+                )
+            )
+        return tuple(parsed)
+    if getattr(role, "tenant_id", None) is None:
+        tmpl = registry.get_role_template(role.name)
+        if tmpl is not None and tmpl.rules:
+            for spec in tmpl.rules:
+                parsed.append(
+                    CachedPolicyRule(
+                        permission=spec.permission,
+                        effect=spec.effect,
+                        condition=canonicalize_condition(spec.condition),
+                        fields=frozenset(spec.fields) if spec.fields is not None else None,
+                    )
+                )
+    return tuple(parsed)
 
 
 def _cache_key(tenant_id: Any, grants_version: int, membership_id: Any) -> str:
-    return f"tenant_plane:grants:{tenant_id}:{grants_version}:{membership_id}"
+    return (
+        f"tenant_plane:grants:{_CACHE_SCHEMA_VERSION}:{tenant_id}:{grants_version}:{membership_id}"
+    )
 
 
 def get_membership_grants(
@@ -82,6 +134,26 @@ def get_membership_grants(
         valid_lower_inc = bool(getattr(valid, "lower_inc", True))
         valid_upper_inc = bool(getattr(valid, "upper_inc", False))
         perm_codes = frozenset(p.code for p in assignment.role.permissions.all())
+        raw_conditions = getattr(assignment, "conditions", None) or {}
+        raw_allowed_fields = getattr(assignment, "allowed_fields", None)
+        try:
+            canon_conditions = canonicalize_condition(raw_conditions) if raw_conditions else {}
+            if raw_allowed_fields is None:
+                parsed_allowed_fields: frozenset[str] | None = None
+            elif isinstance(raw_allowed_fields, (list, tuple, set, frozenset)) and all(
+                isinstance(item, str) for item in raw_allowed_fields
+            ):
+                parsed_allowed_fields = frozenset(raw_allowed_fields)
+            else:
+                raise ValueError(f"Invalid allowed_fields value: {raw_allowed_fields!r}")
+            parsed_policy_rules = _cached_rules_for_role(assignment.role)
+        except (ConditionError, ValueError, TypeError):
+            logger.warning(
+                "Skipping RoleAssignment %s due to invalid ABAC configuration",
+                assignment.pk,
+                exc_info=True,
+            )
+            continue
         grants.append(
             CachedGrant(
                 assignment_id=assignment.pk,
@@ -100,6 +172,10 @@ def get_membership_grants(
                 source=assignment.source,
                 valid_lower_inc=valid_lower_inc,
                 valid_upper_inc=valid_upper_inc,
+                role_name=assignment.role.name,
+                conditions=canon_conditions,
+                allowed_fields=parsed_allowed_fields,
+                policy_rules=parsed_policy_rules,
             )
         )
 
@@ -267,9 +343,34 @@ def _on_role_max_delegable_changed(
     _role_m2m_changed("max_delegable", sender, instance, action, reverse, pk_set)
 
 
+def _before_role_save(sender: Any, instance: Any, update_fields: Any = None, **kwargs: Any) -> None:
+    """Remember the stored rules so ``_on_role_saved`` can audit what changed."""
+    if update_fields is not None and "policy_rules" not in update_fields:
+        return
+    stored = sender._base_manager.filter(pk=instance.pk).values_list("policy_rules", flat=True)
+    instance._tp_old_policy_rules = list(stored.first() or [])
+
+
 def _on_role_saved(sender: Any, instance: Any, created: bool, **kwargs: Any) -> None:
+    from tenant_plane.authz.signals import role_permissions_changed
+
     if not created:
         _bump_tenants_for_role(instance)
+    old = instance.__dict__.pop("_tp_old_policy_rules", None)
+    new = list(instance.policy_rules or [])
+    if old is None or old == new:
+        return
+    changed = [rule for rule in old if rule not in new] + [rule for rule in new if rule not in old]
+    role_permissions_changed.send(
+        sender=sender,
+        ctx=current_context(),
+        role=instance,
+        field="policy_rules",
+        action="changed",
+        permission_codes=sorted({str(rule.get("permission", "")) for rule in changed}),
+        old_policy_rules=old,
+        new_policy_rules=new,
+    )
 
 
 def _on_assignment_saved(sender: Any, instance: Any, **kwargs: Any) -> None:
@@ -286,7 +387,7 @@ def _on_tenant_authz_deleted(sender: Any, instance: Any, **kwargs: Any) -> None:
 
 
 def connect_cache_invalidation_signals() -> None:
-    from django.db.models.signals import m2m_changed, post_delete, post_save
+    from django.db.models.signals import m2m_changed, post_delete, post_save, pre_save
 
     from tenant_plane.authz.models import Group, Role
 
@@ -304,6 +405,11 @@ def connect_cache_invalidation_signals() -> None:
         _on_role_max_delegable_changed,
         sender=Role.max_delegable.through,
         dispatch_uid="tenant_plane_authz_role_max_delegable_changed",
+    )
+    pre_save.connect(
+        _before_role_save,
+        sender=Role,
+        dispatch_uid="tenant_plane_authz_role_before_save",
     )
     post_save.connect(
         _on_role_saved,

@@ -1,3 +1,8 @@
+from tenant_plane.authz.services.enforcement import (
+    authorize,
+    prepare_create,
+    prepare_update,
+)
 from tenant_plane.authz.services.grants import (
     ASSIGN_PERMISSION,
     grant_role,
@@ -30,10 +35,13 @@ __all__ = [
     "GroupSyncResult",
     "SeparationOfDutiesError",
     "add_group_member",
+    "authorize",
     "create_group",
     "create_sod_rule",
     "delete_sod_rule",
     "grant_role",
+    "prepare_create",
+    "prepare_update",
     "remove_group_member",
     "revoke_assignment",
     "sync_group",

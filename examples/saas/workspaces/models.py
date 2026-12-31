@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import ClassVar
 
+from django.conf import settings
 from django.db import models
 
 from tenant_plane.api import TenantScopedModel, UnitScopedModel
@@ -45,3 +46,33 @@ class Invoice(TenantScopedModel):
 
     def __str__(self) -> str:
         return self.number
+
+
+class DocumentStatus(models.TextChoices):
+    DRAFT = "draft", "Draft"
+    PUBLISHED = "published", "Published"
+    ARCHIVED = "archived", "Archived"
+
+
+class Document(UnitScopedModel):
+    """A unit-scoped document demonstrating ABAC, environment rules, and field permissions."""
+
+    resource_type = "document"
+
+    title = models.CharField(max_length=200)
+    content = models.TextField(blank=True, default="")
+    status = models.CharField(
+        max_length=20,
+        choices=DocumentStatus.choices,
+        default=DocumentStatus.DRAFT,
+    )
+    is_locked = models.BooleanField(default=False)
+    creator = models.ForeignKey(
+        settings.TENANT_PLANE_MEMBERSHIP_MODEL,
+        on_delete=models.PROTECT,
+        related_name="+",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self) -> str:
+        return self.title

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+from django.core.exceptions import ValidationError
 from django.http import (
     HttpRequest,
     HttpResponse,
@@ -12,10 +13,18 @@ from django.http import (
     JsonResponse,
 )
 from django.shortcuts import get_object_or_404
-from django.views.decorators.http import require_GET, require_POST
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
-from tenant_plane.api import ResourceRef, check, current_context, scope_queryset
-from workspaces.models import Invoice, Project
+from tenant_plane.api import (
+    AuthorizationError,
+    OrgUnit,
+    ResourceRef,
+    check,
+    current_context,
+    scope_queryset,
+)
+from workspaces import services as doc_services
+from workspaces.models import Document, Invoice, Project
 
 
 def _project_json(project: Project) -> dict[str, object]:
@@ -73,3 +82,47 @@ def invoice_list(request: HttpRequest) -> HttpResponse:
             ]
         }
     )
+
+
+@require_http_methods(["GET", "POST"])
+def document_list_or_create(request: HttpRequest) -> HttpResponse:
+    ctx = current_context()
+    if request.method == "GET":
+        docs = doc_services.list_documents(ctx)
+        return JsonResponse({"documents": [doc_services.serialize_document(ctx, d) for d in docs]})
+    try:
+        payload = json.loads(request.body or b"{}")
+        unit_id = payload.pop("unit_id")
+    except (ValueError, KeyError, AttributeError):
+        return HttpResponseBadRequest("unit_id and JSON object payload are required")
+    unit = get_object_or_404(OrgUnit, pk=unit_id)
+    try:
+        doc = doc_services.create_document(ctx, unit=unit, data=payload)
+    except AuthorizationError:
+        return HttpResponseForbidden()
+    except ValidationError as exc:
+        return JsonResponse({"errors": exc.message_dict}, status=400)
+    return JsonResponse(doc_services.serialize_document(ctx, doc), status=201)
+
+
+@require_http_methods(["GET", "PATCH", "DELETE"])
+def document_detail_or_update(request: HttpRequest, document_id: int) -> HttpResponse:
+    ctx = current_context()
+    doc = get_object_or_404(Document.objects.select_related("unit"), pk=document_id)
+    try:
+        if request.method == "GET":
+            doc_services.get_document(ctx, doc.pk)
+            return JsonResponse(doc_services.serialize_document(ctx, doc))
+        if request.method == "PATCH":
+            try:
+                payload = json.loads(request.body or b"{}")
+            except ValueError:
+                return HttpResponseBadRequest("Invalid JSON")
+            updated = doc_services.update_document(ctx, doc, payload)
+            return JsonResponse(doc_services.serialize_document(ctx, updated))
+        doc_services.delete_document(ctx, doc)
+        return HttpResponse(status=204)
+    except AuthorizationError:
+        return HttpResponseForbidden()
+    except ValidationError as exc:
+        return JsonResponse({"errors": exc.message_dict}, status=400)

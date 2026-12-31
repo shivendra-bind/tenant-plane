@@ -12,6 +12,12 @@ from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 
 DEFAULTS: dict[str, Any] = {
+    # Optional callable or dotted path: ``(ctx) -> Mapping[str, Any]`` supplying custom ``env.*``
+    # attributes for declarative ABAC conditions.
+    "ABAC_ENV_PROVIDER": None,
+    # Allowlist mapping custom ``subject.<name>`` ABAC keys to plain Membership field names or
+    # ``(ctx) -> Any`` callables.
+    "ABAC_SUBJECT_ATTRS": {},
     "AUDIT_ALLOW_SAMPLE_RATE": 1.0,
     "AUDIT_BATCH_SIZE": 100,
     "AUDIT_CHANGELOG_RETENTION_DAYS": 365,

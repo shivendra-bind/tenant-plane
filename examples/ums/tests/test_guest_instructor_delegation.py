@@ -88,9 +88,9 @@ def _build_ums_delegation_world(*, require_home_approval: bool) -> dict[str, Any
     instructor_role = Role.objects.get(tenant=None, name="academics.instructor")
     guest_role = Role.objects.get(tenant=None, name="academics.guest_instructor")
 
-    p_invite, _ = Permission.objects.get_or_create(code=INVITE_PERMISSION)
-    p_release, _ = Permission.objects.get_or_create(code=RELEASE_PERMISSION)
-    p_revoke, _ = Permission.objects.get_or_create(code=REVOKE_PERMISSION)
+    p_invite = Permission.objects.get(code=INVITE_PERMISSION)
+    p_release = Permission.objects.get(code=RELEASE_PERMISSION)
+    p_revoke = Permission.objects.get(code=REVOKE_PERMISSION)
 
     host_delegation_role = Role.objects.create(tenant=tenant_a, name="Host Delegator")
     host_delegation_role.permissions.add(p_invite, p_revoke)
