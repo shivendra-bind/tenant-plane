@@ -1,6 +1,6 @@
 services:
   db:
-    image: postgres:18
+    image: postgres:19
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-tenant_plane}
       POSTGRES_USER: ${POSTGRES_USER:-tenant_plane}
