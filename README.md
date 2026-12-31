@@ -351,7 +351,7 @@ PostgreSQL versions, with a separate dependency-vulnerability audit.
 
 ## Roadmap
 
-- [ ] First PyPI beta release (`0.1.0b1`)
+- [x] First PyPI beta release (`0.1.0b1`)
 - [ ] Public API reference (`tenant_plane.api`) and migration/upgrade guide
 - [ ] Review of [docs/threat-model.md](docs/threat-model.md) and external security review before `1.0`
 - [ ] Final pre-`1.0` review of app labels, table names, and initial migrations
