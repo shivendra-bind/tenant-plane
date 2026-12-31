@@ -475,3 +475,83 @@ def test_security_regressions_underscore_contains_and_deny_without_obj(tenants, 
         role.policy_rules = [r.to_dict() for r in uncond_deny.rules]
         role.save()
         assert has_any_grant(ctx, code) is False
+
+
+@pytest.mark.django_db
+def test_bool_vs_int_sql_and_python_parity(tenants, units, memberships):
+    from tenant_plane.authz.conditions import ConstBool, compile_condition_to_q
+
+    tenant_a, _ = tenants
+    unit_a, _ = units
+    membership_a, _ = memberships
+    now = datetime(2026, 12, 30, 14, 0, tzinfo=UTC)
+
+    with context(tenant_a, membership_a):
+        ctx = current_context()
+        assert ctx is not None
+        rec = UnitRecord.objects.create(unit=unit_a, name="bool-int")
+        rec_pk = rec.pk
+        role = Role.objects.create(tenant=tenant_a, name="BoolIntRole")
+        ra_true = RoleAssignment.objects.create(
+            membership=membership_a,
+            role=role,
+            scope_type=ScopeType.UNIT,
+            unit=unit_a,
+            include_descendants=True,
+        )
+        ra_false = RoleAssignment.objects.create(
+            membership=membership_a,
+            role=role,
+            scope_type=ScopeType.UNIT,
+            unit=unit_a,
+            include_descendants=False,
+        )
+
+        # 1. Bool operands against integer/PK column must match Python (no True -> 1 coercion)
+        int_cases: list[dict[str, Any]] = [
+            {"id": True},
+            {"id": False},
+            {"id": {"$ne": True}},
+            {"id": {"$in": [True, False]}},
+            {"id": {"$in": [True, rec_pk]}},
+            {"id": {"$nin": [True]}},
+            {"id": {"$nin": [True, rec_pk]}},
+        ]
+        all_recs = list(UnitRecord.objects.all())
+        for cond in int_cases:
+            compiled = compile_condition_to_q(cond, ctx=ctx, now=now, model=UnitRecord)
+            if isinstance(compiled, ConstBool):
+                sql_ids = {r.pk for r in all_recs} if compiled.value else set()
+            else:
+                sql_ids = set(UnitRecord.objects.filter(compiled).values_list("pk", flat=True))
+            py_ids = {
+                r.pk
+                for r in all_recs
+                if evaluate_condition(cond, ctx=ctx, resource=ResourceRef.from_object(r), now=now)
+            }
+            assert sql_ids == py_ids, f"UnitRecord mismatch for {cond!r}: {sql_ids} != {py_ids}"
+
+        # 2. Integer operands against BooleanField must match Python (no 1 -> True coercion)
+        bool_cases: list[dict[str, Any]] = [
+            {"include_descendants": 1},
+            {"include_descendants": 0},
+            {"include_descendants": {"$ne": 1}},
+            {"include_descendants": {"$in": [1, 0]}},
+            {"include_descendants": {"$in": [1, True]}},
+            {"include_descendants": {"$nin": [1]}},
+            {"include_descendants": {"$nin": [1, True]}},
+            {"include_descendants": {"$gte": 0}},
+        ]
+        all_ras = [ra_true, ra_false]
+        for cond in bool_cases:
+            compiled = compile_condition_to_q(cond, ctx=ctx, now=now, model=RoleAssignment)
+            if isinstance(compiled, ConstBool):
+                sql_ids = {r.pk for r in all_ras} if compiled.value else set()
+            else:
+                sql_ids = set(RoleAssignment.objects.filter(compiled).values_list("pk", flat=True))
+            py_ids = {
+                r.pk
+                for r in all_ras
+                if evaluate_condition(cond, ctx=ctx, resource=ResourceRef.from_object(r), now=now)
+            }
+            assert sql_ids == py_ids, f"RoleAssignment mismatch for {cond!r}: {sql_ids} != {py_ids}"

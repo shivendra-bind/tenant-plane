@@ -27,7 +27,7 @@ from datetime import datetime
 from typing import Any, Literal
 
 from django.contrib.postgres.fields import ArrayField
-from django.db.models import JSONField, Model, Q
+from django.db.models import BooleanField, JSONField, Model, Q
 from django.utils.module_loading import import_string
 
 from tenant_plane import conf
@@ -671,6 +671,13 @@ def _find_concrete_field(model: type[Model], orm_col: str) -> Any | None:
     return None
 
 
+def _is_bool_compatible(django_field: Any, value: Any) -> bool:
+    """Reject bool-vs-non-bool mismatches that Django would otherwise coerce (e.g. True -> 1)."""
+    if value is None or isinstance(django_field, JSONField):
+        return True
+    return isinstance(value, bool) == isinstance(django_field, BooleanField)
+
+
 def _compile_resource_leaf_to_q(
     node: PredNode,
     *,
@@ -707,11 +714,15 @@ def _compile_resource_leaf_to_q(
     if op == "eq":
         if rhs is None:
             return Q(**{f"{orm_col}__isnull": True})
+        if not _is_bool_compatible(django_field, rhs):
+            return ConstBool(False)
         return Q(**{orm_col: rhs})
 
     if op == "ne":
         if rhs is None:
             return Q(**{f"{orm_col}__isnull": False})
+        if not _is_bool_compatible(django_field, rhs):
+            return ConstBool(True)
         base = ~Q(**{orm_col: rhs})
         return (base | Q(**{f"{orm_col}__isnull": True})) if is_nullable else base
 
@@ -724,26 +735,34 @@ def _compile_resource_leaf_to_q(
         if not isinstance(rhs, (tuple, list, set, frozenset)) or not rhs:
             return ConstBool(False)
         has_none = any(item is None for item in rhs)
-        non_null = [item for item in rhs if item is not None]
+        non_null = [
+            item for item in rhs if item is not None and _is_bool_compatible(django_field, item)
+        ]
         if non_null and has_none:
             return Q(**{f"{orm_col}__in": non_null}) | Q(**{f"{orm_col}__isnull": True})
         if has_none:
             return Q(**{f"{orm_col}__isnull": True})
+        if not non_null:
+            return ConstBool(False)
         return Q(**{f"{orm_col}__in": non_null})
 
     if op == "nin":
         if not isinstance(rhs, (tuple, list, set, frozenset)) or not rhs:
             return ConstBool(True)
         has_none = any(item is None for item in rhs)
-        non_null = [item for item in rhs if item is not None]
+        non_null = [
+            item for item in rhs if item is not None and _is_bool_compatible(django_field, item)
+        ]
         if has_none:
             not_null = Q(**{f"{orm_col}__isnull": False})
             return (not_null & ~Q(**{f"{orm_col}__in": non_null})) if non_null else not_null
+        if not non_null:
+            return ConstBool(True)
         base = ~Q(**{orm_col + "__in": non_null})
         return (base | Q(**{f"{orm_col}__isnull": True})) if is_nullable else base
 
     if op in _ORDER_OPS:
-        if rhs is None or isinstance(rhs, bool):
+        if rhs is None or isinstance(rhs, bool) or isinstance(django_field, BooleanField):
             return ConstBool(negated)
         if negated:
             opp = _OPPOSITE_ORDER_OP[op]
