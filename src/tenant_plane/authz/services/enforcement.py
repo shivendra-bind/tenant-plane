@@ -11,7 +11,7 @@ import copy
 from collections.abc import Mapping
 from typing import Any, TypeVar
 
-from django.db.models import Model
+from django.db.models import ForeignKey, Model
 
 from tenant_plane.authz.ability import AuthorizationError, permissions_for
 from tenant_plane.authz.types import Decision, PolicyBackend, ResourceRef
@@ -21,6 +21,26 @@ from tenant_plane.tenancy.context import Context
 M = TypeVar("M", bound=Model)
 
 _PROTECTED_FIELDS = frozenset({"tenant", "tenant_id"})
+
+
+def _has_org_unit_fk(model_cls: type[Model]) -> bool:
+    """Return True only if ``model_cls`` has a concrete ForeignKey ``unit`` pointing to ``OrgUnit``."""
+    for f in model_cls._meta.concrete_fields:
+        if f.name == "unit":
+            return isinstance(f, ForeignKey) and getattr(f, "related_model", None) is OrgUnit
+    return False
+
+
+def _protected_fields_for_model(model_cls: type[Model]) -> frozenset[str]:
+    """Return fields that untrusted client payloads may never supply on create or update."""
+    protected = set(_PROTECTED_FIELDS) | {"id", "pk"}
+    pk_field = model_cls._meta.pk
+    if pk_field is not None:
+        protected.add(pk_field.name)
+        attname = getattr(pk_field, "attname", None)
+        if attname:
+            protected.add(attname)
+    return frozenset(protected)
 
 
 def _resolve_tenant_unit(tenant_id: Any, unit_or_id: Any) -> OrgUnit:
@@ -126,6 +146,8 @@ def prepare_create(
     model_field_names = {f.name for f in model_cls._meta.concrete_fields} | {
         getattr(f, "attname", "") for f in model_cls._meta.concrete_fields
     }
+    has_unit_fk = _has_org_unit_fk(model_cls)
+    protected = _protected_fields_for_model(model_cls)
 
     seed_kwargs: dict[str, Any] = {}
     if "tenant" in model_field_names:
@@ -135,7 +157,7 @@ def prepare_create(
         if key not in _PROTECTED_FIELDS:
             seed_kwargs[key] = val
 
-    if "unit" in model_field_names:
+    if has_unit_fk:
         has_default_unit, default_unit = _extract_normalized_unit(ctx.tenant.pk, seed_kwargs)
         if not has_default_unit:
             data_unit_probe = {k: v for k, v in data.items() if k in {"unit", "unit_id"}}
@@ -146,14 +168,14 @@ def prepare_create(
             seed_kwargs.pop("unit", None)
 
     seed = model_cls(**seed_kwargs)
-    seed_unit_id = getattr(seed, "unit_id", None)
+    seed_unit_id = getattr(seed, "unit_id", None) if has_unit_fk else None
     restricted = {
         k: v
         for k, v in perms.pick_permitted_fields(permission, data, resource=seed).items()
-        if k not in _PROTECTED_FIELDS
+        if k not in protected and k in model_field_names
     }
 
-    if "unit" in model_field_names:
+    if has_unit_fk:
         has_new_unit, new_unit = _extract_normalized_unit(ctx.tenant.pk, restricted)
         new_unit_id = new_unit.pk if new_unit is not None else None
         if has_new_unit and new_unit_id != seed_unit_id:
@@ -163,7 +185,7 @@ def prepare_create(
                 for k, v in perms.pick_permitted_fields(
                     permission, restricted, resource=dest_seed
                 ).items()
-                if k not in _PROTECTED_FIELDS
+                if k not in protected and k in model_field_names
             }
 
     final_kwargs = dict(seed_kwargs)
@@ -194,22 +216,27 @@ def prepare_update(
     perms = permissions_for(ctx, backend=backend)
     perms.authorize(permission, instance)
 
+    model_cls = type(instance)
+    has_unit_fk = _has_org_unit_fk(model_cls)
+    protected = _protected_fields_for_model(model_cls)
+
     restricted = {
         k: v
         for k, v in perms.pick_permitted_fields(permission, data, resource=instance).items()
-        if k not in _PROTECTED_FIELDS
+        if k not in protected
     }
     if not restricted:
         return {}
 
-    current_unit_id = getattr(instance, "unit_id", None)
     has_unit_change = False
     resolved_unit: OrgUnit | None = None
-    has_unit_key, resolved_unit = _extract_normalized_unit(ctx.tenant.pk, restricted)
-    if has_unit_key:
-        new_unit_id = resolved_unit.pk if resolved_unit is not None else None
-        if new_unit_id != current_unit_id:
-            has_unit_change = True
+    if has_unit_fk:
+        current_unit_id = getattr(instance, "unit_id", None)
+        has_unit_key, resolved_unit = _extract_normalized_unit(ctx.tenant.pk, restricted)
+        if has_unit_key:
+            new_unit_id = resolved_unit.pk if resolved_unit is not None else None
+            if new_unit_id != current_unit_id:
+                has_unit_change = True
 
     if has_unit_change:
         moved = _clone_with_unit(instance, resolved_unit)
@@ -217,7 +244,7 @@ def prepare_update(
         restricted = {
             k: v
             for k, v in perms.pick_permitted_fields(permission, restricted, resource=moved).items()
-            if k not in _PROTECTED_FIELDS
+            if k not in protected
         }
 
     if verify_final_state:

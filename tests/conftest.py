@@ -1,5 +1,6 @@
 import os
 from collections.abc import Iterator
+from copy import copy
 from typing import Any
 
 import pytest
@@ -37,6 +38,16 @@ def django_db_setup(django_db_setup: None, django_db_blocker: Any) -> Iterator[N
     yield
     with django_db_blocker.unblock():
         nonowner.disable()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_registry() -> Iterator[None]:
+    """Undo permission registrations after each test, so results do not depend on test order."""
+    from tenant_plane.api import registry
+
+    saved = {name: copy(value) for name, value in vars(registry).items()}
+    yield
+    vars(registry).update(saved)
 
 
 @pytest.fixture

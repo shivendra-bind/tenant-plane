@@ -5,7 +5,12 @@ from typing import Any
 
 from django.core.exceptions import ValidationError
 from rest_framework.generics import GenericAPIView
-from rest_framework.mixins import DestroyModelMixin, RetrieveModelMixin, UpdateModelMixin
+from rest_framework.mixins import (
+    CreateModelMixin,
+    DestroyModelMixin,
+    RetrieveModelMixin,
+    UpdateModelMixin,
+)
 from rest_framework.permissions import SAFE_METHODS, BasePermission
 from rest_framework.request import Request
 from rest_framework.views import APIView
@@ -125,6 +130,15 @@ def _unit_resource_from_request(
     )
 
 
+def _is_create_action(request: Request, view: APIView) -> bool:
+    if request.method != "POST":
+        return False
+    action = getattr(view, "action", None)
+    if action is not None:
+        return bool(action == "create")
+    return isinstance(view, CreateModelMixin)
+
+
 class TenantPlanePermission(BasePermission):
     """Delegates to ``tenant_plane.check``. Default deny.
 
@@ -157,7 +171,7 @@ class TenantPlanePermission(BasePermission):
             return check(ctx, code, resource).allowed
         if request.method == "POST" and (
             getattr(view, "defer_create_check_to_serializer", False)
-            or _uses_tenant_serializer_mixin(view)
+            or (_is_create_action(request, view) and _uses_tenant_serializer_mixin(view))
         ):
             return has_any_grant(ctx, code)
         unit_field = getattr(view, "permission_unit_field", None)

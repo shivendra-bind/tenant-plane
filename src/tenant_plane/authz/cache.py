@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -9,13 +10,17 @@ from django.core.cache import caches
 from django.db import router, transaction
 from django.db.models import Q
 
-from tenant_plane.authz.conditions import canonicalize_condition
+from tenant_plane.authz.conditions import ConditionError, canonicalize_condition
 from tenant_plane.authz.models import RoleAssignment
 from tenant_plane.authz.policy import PolicyEffect, PolicyRuleSpec
 from tenant_plane.authz.registry import registry
 from tenant_plane.org.services.versions import get_grants_version
 from tenant_plane.tenancy.context import Context, current_context
 from tenant_plane.tenancy.models import TenantMismatchError
+
+logger = logging.getLogger(__name__)
+
+_CACHE_SCHEMA_VERSION = "v2"
 
 _group_audit_ctx: ContextVar[Context | None] = ContextVar(
     "tenant_plane_group_audit_ctx", default=None
@@ -88,7 +93,9 @@ def _cached_rules_for_role(role: Any) -> tuple[CachedPolicyRule, ...]:
 
 
 def _cache_key(tenant_id: Any, grants_version: int, membership_id: Any) -> str:
-    return f"tenant_plane:grants:{tenant_id}:{grants_version}:{membership_id}"
+    return (
+        f"tenant_plane:grants:{_CACHE_SCHEMA_VERSION}:{tenant_id}:{grants_version}:{membership_id}"
+    )
 
 
 def get_membership_grants(
@@ -129,6 +136,24 @@ def get_membership_grants(
         perm_codes = frozenset(p.code for p in assignment.role.permissions.all())
         raw_conditions = getattr(assignment, "conditions", None) or {}
         raw_allowed_fields = getattr(assignment, "allowed_fields", None)
+        try:
+            canon_conditions = canonicalize_condition(raw_conditions) if raw_conditions else {}
+            if raw_allowed_fields is None:
+                parsed_allowed_fields: frozenset[str] | None = None
+            elif isinstance(raw_allowed_fields, (list, tuple, set, frozenset)) and all(
+                isinstance(item, str) for item in raw_allowed_fields
+            ):
+                parsed_allowed_fields = frozenset(raw_allowed_fields)
+            else:
+                raise ValueError(f"Invalid allowed_fields value: {raw_allowed_fields!r}")
+            parsed_policy_rules = _cached_rules_for_role(assignment.role)
+        except (ConditionError, ValueError, TypeError):
+            logger.warning(
+                "Skipping RoleAssignment %s due to invalid ABAC configuration",
+                assignment.pk,
+                exc_info=True,
+            )
+            continue
         grants.append(
             CachedGrant(
                 assignment_id=assignment.pk,
@@ -148,11 +173,9 @@ def get_membership_grants(
                 valid_lower_inc=valid_lower_inc,
                 valid_upper_inc=valid_upper_inc,
                 role_name=assignment.role.name,
-                conditions=canonicalize_condition(raw_conditions) if raw_conditions else {},
-                allowed_fields=(
-                    frozenset(raw_allowed_fields) if raw_allowed_fields is not None else None
-                ),
-                policy_rules=_cached_rules_for_role(assignment.role),
+                conditions=canon_conditions,
+                allowed_fields=parsed_allowed_fields,
+                policy_rules=parsed_policy_rules,
             )
         )
 

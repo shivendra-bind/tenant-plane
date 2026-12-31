@@ -18,10 +18,13 @@ from tenant_plane.authz.conditions import (
 from tenant_plane.authz.evaluator import (
     MAX_SPONSOR_DEPTH,
     _scope_covers,
+    check_global_condition,
     check_membership,
     check_namespace_enabled,
+    check_predicate,
     check_tenant,
     is_within_range,
+    resolve_resource_spec,
 )
 from tenant_plane.authz.models import AssignmentSource, Group, Role, RoleAssignment, ScopeType
 from tenant_plane.authz.policy import normalize_field_list
@@ -97,6 +100,16 @@ def _canonical_role_rules_for_perm(
     return tuple(items)
 
 
+def _role_rules_are_unrestricted(rules: tuple[Any, ...], permission: str) -> bool:
+    """Return True if ``rules`` place no condition, field, or deny restriction on ``permission``."""
+    perm_rules = [r for r in rules if r.permission == permission]
+    if not perm_rules:
+        return True
+    if any(r.effect == "deny" for r in perm_rules):
+        return False
+    return any(r.effect == "allow" and not r.condition and r.fields is None for r in perm_rules)
+
+
 def _grant_dominates_restrictions(
     grant: CachedGrant,
     permission: str,
@@ -120,8 +133,13 @@ def _grant_dominates_restrictions(
         target_allowed_fields is None or not target_allowed_fields.issubset(grant.allowed_fields)
     ):
         return False
+    if _role_rules_are_unrestricted(grant.policy_rules, permission):
+        return True
+    perm_rules = [r for r in grant.policy_rules if r.permission == permission]
+    if any(condition_uses_subject_ref(r.condition) for r in perm_rules):
+        return False
     granter_rules_sig = _canonical_role_rules_for_perm(grant.policy_rules, permission)
-    return not (granter_rules_sig and granter_rules_sig != target_role_rules_sig)
+    return granter_rules_sig == target_role_rules_sig
 
 
 def evaluate_grant_coverage(
@@ -137,13 +155,19 @@ def evaluate_grant_coverage(
     target_allowed_fields: Collection[str] | None = None,
     target_role_rules: tuple[Any, ...] = (),
 ) -> tuple[bool, list[CachedGrant]]:
-    """Verify actor context/namespace and return active covering grants without escalation."""
+    """Verify actor context/namespace/conditions/predicates and return covering grants."""
     if check_tenant(ctx, target_res) is not None:
         return (False, [])
     now = backend.clock()
     if check_membership(ctx, now) is not None:
         return (False, [])
     if check_namespace_enabled(ctx, permission, target_res) is not None:
+        return (False, [])
+    res_spec = resolve_resource_spec(permission, target_res)
+    field_map = res_spec.field_map() if res_spec is not None else None
+    if check_global_condition(ctx, permission, target_res, now, field_map=field_map) is not None:
+        return (False, [])
+    if check_predicate(ctx, permission, target_res) is not None:
         return (False, [])
 
     canon_cond = canonicalize_condition(target_conditions) if target_conditions else {}
@@ -251,6 +275,7 @@ def authority_upper_bound(
     target_conditions: Mapping[str, Any] | None = None,
     target_allowed_fields: Collection[str] | None = None,
     target_role_rules: tuple[Any, ...] = (),
+    granter_max_delegable: Mapping[Any, frozenset[str]] | None = None,
 ) -> datetime | None:
     """Latest instant at which the actor still holds every permission for the target scope.
 
@@ -264,8 +289,25 @@ def authority_upper_bound(
     target_fields_set = (
         frozenset(target_allowed_fields) if target_allowed_fields is not None else None
     )
-    bounds: list[datetime] = []
     meta_perms = {ASSIGN_PERMISSION, "tenant_plane.delegation.invite"}
+    resolved_max_delegable: Mapping[Any, frozenset[str]]
+    if granter_max_delegable is not None:
+        resolved_max_delegable = granter_max_delegable
+    elif any(p not in meta_perms for p in permissions):
+        role_ids = {g.role_id for g in grants if g.revoked_at is None}
+        loaded: dict[Any, frozenset[str]] = {}
+        if role_ids:
+            for granter_role in Role._base_manager.filter(pk__in=role_ids).prefetch_related(
+                "max_delegable"
+            ):
+                loaded[granter_role.pk] = frozenset(
+                    p.code for p in granter_role.max_delegable.all()
+                )
+        resolved_max_delegable = loaded
+    else:
+        resolved_max_delegable = {}
+
+    bounds: list[datetime] = []
     for permission in permissions:
         is_meta_perm = permission in meta_perms
         target_sig = (
@@ -291,13 +333,26 @@ def authority_upper_bound(
                 target_res=target_res,
             )
             and (
-                is_meta_perm
-                or _grant_dominates_restrictions(
-                    g,
-                    permission,
-                    target_conditions=canon_cond,
-                    target_allowed_fields=target_fields_set,
-                    target_role_rules_sig=target_sig,
+                (
+                    is_meta_perm
+                    and _grant_dominates_restrictions(
+                        g,
+                        permission,
+                        target_conditions={},
+                        target_allowed_fields=None,
+                        target_role_rules_sig=(),
+                    )
+                )
+                or (
+                    not is_meta_perm
+                    and permission in resolved_max_delegable.get(g.role_id, frozenset())
+                    and _grant_dominates_restrictions(
+                        g,
+                        permission,
+                        target_conditions=canon_cond,
+                        target_allowed_fields=target_fields_set,
+                        target_role_rules_sig=target_sig,
+                    )
                 )
             )
         ]
@@ -459,6 +514,7 @@ def assert_can_grant(
         target_conditions=canon_cond,
         target_allowed_fields=target_fields_set,
         target_role_rules=target_role_rules,
+        granter_max_delegable=granter_max_delegable,
     )
 
 

@@ -336,11 +336,15 @@ class RoleAssignment(TenantScopedModel):
         from tenant_plane.authz.conditions import canonicalize_condition
         from tenant_plane.authz.policy import normalize_field_list
 
-        if self.conditions is None:
-            self.conditions = {}
-        elif self.conditions:
-            self.conditions = canonicalize_condition(self.conditions)
-        if self.allowed_fields is not None:
+        update_fields = kwargs.get("update_fields")
+        if update_fields is None or "conditions" in update_fields:
+            if self.conditions is None:
+                self.conditions = {}
+            elif self.conditions:
+                self.conditions = canonicalize_condition(self.conditions)
+        if (update_fields is None or "allowed_fields" in update_fields) and (
+            self.allowed_fields is not None
+        ):
             norm = normalize_field_list(self.allowed_fields, context_label="allowed_fields")
             self.allowed_fields = list(norm) if norm is not None else None
         tenant_id = self.tenant_id or getattr(getattr(self, "tenant", None), "pk", None)

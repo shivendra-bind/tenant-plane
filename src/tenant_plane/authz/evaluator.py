@@ -144,6 +144,21 @@ def _scope_covers(grant: CachedGrant, resource: ResourceRef | None) -> bool:
     return False
 
 
+def _expand_fields(
+    fields: frozenset[str],
+    field_aliases: Mapping[str, frozenset[str]] | None,
+) -> frozenset[str]:
+    if not field_aliases or not fields:
+        return fields
+    expanded: set[str] = set()
+    for name in fields:
+        expanded.add(name)
+        alias_group = field_aliases.get(name)
+        if alias_group:
+            expanded.update(alias_group)
+    return frozenset(expanded)
+
+
 def evaluate_grant_fields(
     grant: CachedGrant,
     *,
@@ -153,6 +168,7 @@ def evaluate_grant_fields(
     now: datetime,
     field_map: Mapping[str, str] | None,
     known_fields: frozenset[str] | None = None,
+    field_aliases: Mapping[str, frozenset[str]] | None = None,
 ) -> tuple[bool, frozenset[str] | None, frozenset[str]]:
     """Evaluate assignment conditions and role ``policy_rules`` for one scope-matched grant.
 
@@ -213,16 +229,17 @@ def evaluate_grant_fields(
             union_fields: set[str] = set()
             for rule in matching_allows:
                 if rule.fields is not None:
-                    union_fields.update(rule.fields)
+                    union_fields.update(_expand_fields(rule.fields, field_aliases))
             allow_fields = frozenset(union_fields)
 
     if grant.allowed_fields is not None:
+        expanded_grant_fields = _expand_fields(grant.allowed_fields, field_aliases)
         if allow_fields is None:
-            allow_fields = grant.allowed_fields
+            allow_fields = expanded_grant_fields
         else:
-            allow_fields = allow_fields & grant.allowed_fields
+            allow_fields = allow_fields & expanded_grant_fields
 
-    frozen_denied = frozenset(denied_fields)
+    frozen_denied = _expand_fields(frozenset(denied_fields), field_aliases)
     if frozen_denied:
         if allow_fields is not None:
             allow_fields = allow_fields - frozen_denied
@@ -272,6 +289,7 @@ def match_assignment_abac(
     field: str | None = None,
     field_map: Mapping[str, str] | None = None,
     known_fields: frozenset[str] | None = None,
+    field_aliases: Mapping[str, frozenset[str]] | None = None,
 ) -> tuple[CachedGrant | None, str]:
     """Match the first active grant satisfying scope, ABAC conditions, deny rules, and ``field``.
 
@@ -305,6 +323,7 @@ def match_assignment_abac(
             now=now,
             field_map=field_map,
             known_fields=known_fields,
+            field_aliases=field_aliases,
         )
         if not matched:
             if allow_fields is not None and not allow_fields:

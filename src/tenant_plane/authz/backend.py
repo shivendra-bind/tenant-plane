@@ -21,6 +21,7 @@ from tenant_plane.authz.conditions import (
     or_q,
 )
 from tenant_plane.authz.evaluator import (
+    _expand_fields,
     check_global_condition,
     check_membership,
     check_namespace_enabled,
@@ -72,6 +73,45 @@ def _infer_known_fields(
     return None
 
 
+def _model_field_aliases(model_or_obj: Any) -> dict[str, frozenset[str]]:
+    """Map Django FK/concrete ``name`` and ``attname`` pairs (e.g. ``unit`` <-> ``unit_id``)."""
+    if model_or_obj is None:
+        return {}
+    model = (
+        model_or_obj
+        if isinstance(model_or_obj, type) and issubclass(model_or_obj, Model)
+        else (model_or_obj.__class__ if isinstance(model_or_obj, Model) else None)
+    )
+    if model is None:
+        return {}
+    aliases: dict[str, frozenset[str]] = {}
+    for f in model._meta.concrete_fields:
+        attname = getattr(f, "attname", None)
+        if attname and attname != f.name:
+            group = frozenset({f.name, attname})
+            aliases[f.name] = group
+            aliases[attname] = group
+    return aliases
+
+
+def _merge_field_aliases(
+    base: Mapping[str, frozenset[str]],
+    extra: Mapping[str, Iterable[str]] | None,
+) -> dict[str, frozenset[str]]:
+    if not extra:
+        return dict(base)
+    merged: dict[str, set[str]] = {k: set(v) for k, v in base.items()}
+    for key, values in extra.items():
+        group = set(values)
+        group.add(key)
+        for member in list(group):
+            if member in merged:
+                group.update(merged[member])
+        for member in group:
+            merged.setdefault(member, set()).update(group)
+    return {k: frozenset(v) for k, v in merged.items()}
+
+
 def _compile_role_rules_to_q(
     grant: CachedGrant,
     *,
@@ -85,46 +125,93 @@ def _compile_role_rules_to_q(
     if not role_rules:
         return ConstBool(True)
 
-    # Identify field-level deny rules that unconditionally apply to every row (ConstBool(True)).
+    model_aliases = _model_field_aliases(model)
+    # Classify field-level deny rules into unconditional (ConstBool(True)) vs conditional.
     unconditional_denied_fields: set[str] = set()
+    cond_deny_negations: dict[str, list[ConstBool | Q]] = {}
     for r in role_rules:
         if r.effect == "deny" and r.fields is not None:
             compiled_deny = compile_condition_to_q(
                 r.condition, ctx=ctx, now=now, model=model, field_map=field_map
             )
+            expanded_deny = _expand_fields(r.fields, model_aliases)
             if isinstance(compiled_deny, ConstBool) and compiled_deny.value:
-                unconditional_denied_fields.update(r.fields)
+                unconditional_denied_fields.update(expanded_deny)
+            elif not (isinstance(compiled_deny, ConstBool) and not compiled_deny.value):
+                neg_q = negate_condition_q(
+                    r.condition, ctx=ctx, now=now, model=model, field_map=field_map
+                )
+                for fname in expanded_deny:
+                    cond_deny_negations.setdefault(fname, []).append(neg_q)
 
-    if grant.allowed_fields is not None and not (
-        grant.allowed_fields - unconditional_denied_fields
+    expanded_grant_fields = (
+        _expand_fields(grant.allowed_fields, model_aliases)
+        if grant.allowed_fields is not None
+        else None
+    )
+    if expanded_grant_fields is not None and not (
+        expanded_grant_fields - unconditional_denied_fields
     ):
         return ConstBool(False)
 
     allow_parts: list[ConstBool | Q] = []
+    all_model_fields: set[str] | None = None
     for r in role_rules:
         if r.effect != "allow":
             continue
-        effective_fields = r.fields
-        if grant.allowed_fields is not None:
+        effective_fields = _expand_fields(r.fields, model_aliases) if r.fields is not None else None
+        if expanded_grant_fields is not None:
             effective_fields = (
-                grant.allowed_fields
+                expanded_grant_fields
                 if effective_fields is None
-                else (effective_fields & grant.allowed_fields)
+                else (effective_fields & expanded_grant_fields)
             )
+        allow_cond_q = compile_condition_to_q(
+            r.condition, ctx=ctx, now=now, model=model, field_map=field_map
+        )
+        if isinstance(allow_cond_q, ConstBool) and not allow_cond_q.value:
+            continue
+
         if effective_fields is not None:
             effective_fields = effective_fields - unconditional_denied_fields
             if not effective_fields:
                 continue
-        allow_parts.append(
-            compile_condition_to_q(r.condition, ctx=ctx, now=now, model=model, field_map=field_map)
-        )
+            if cond_deny_negations:
+                any_survives: ConstBool | Q
+                survives_parts: list[ConstBool | Q] = []
+                unrestricted_field = False
+                for fname in effective_fields:
+                    if fname not in cond_deny_negations:
+                        unrestricted_field = True
+                        break
+                    survives_parts.append(and_q(*cond_deny_negations[fname]))
+                any_survives = ConstBool(True) if unrestricted_field else or_q(*survives_parts)
+                allow_parts.append(and_q(allow_cond_q, any_survives))
+            else:
+                allow_parts.append(allow_cond_q)
+        elif cond_deny_negations:
+            if all_model_fields is None:
+                all_model_fields = {
+                    f.name for f in model._meta.concrete_fields
+                } - unconditional_denied_fields
+            if not all_model_fields:
+                continue
+            if all(fname in cond_deny_negations for fname in all_model_fields):
+                any_survives = or_q(
+                    *(and_q(*cond_deny_negations[fname]) for fname in all_model_fields)
+                )
+                allow_parts.append(and_q(allow_cond_q, any_survives))
+            else:
+                allow_parts.append(allow_cond_q)
+        else:
+            allow_parts.append(allow_cond_q)
     if not allow_parts:
         return ConstBool(False)
     allow_q = or_q(*allow_parts)
     if isinstance(allow_q, ConstBool) and not allow_q.value:
         return ConstBool(False)
 
-    # Only row-level deny rules (fields is None) exclude entire rows from scope_queryset.
+    # Row-level deny rules (fields is None) exclude entire rows from scope_queryset.
     deny_negations: list[ConstBool | Q] = [
         negate_condition_q(r.condition, ctx=ctx, now=now, model=model, field_map=field_map)
         for r in role_rules
@@ -222,6 +309,7 @@ class DefaultPolicyBackend:
         )
         res_spec = resolve_resource_spec(permission, res)
         field_map = res_spec.field_map() if res_spec is not None else None
+        model_aliases = _model_field_aliases(res.obj if res is not None else None)
         matched, match_reason = match_assignment_abac(
             grants,
             ctx=ctx,
@@ -231,6 +319,7 @@ class DefaultPolicyBackend:
             field=field,
             field_map=field_map,
             known_fields=None,
+            field_aliases=model_aliases,
         )
         if matched is None:
             return Decision(False, match_reason, permission)
@@ -254,6 +343,7 @@ class DefaultPolicyBackend:
         resource: ResourceRef | Any = None,
         *,
         all_fields: Iterable[str] | None = None,
+        field_aliases: Mapping[str, Iterable[str]] | None = None,
     ) -> frozenset[str] | None:
         """Return permitted fields for ``(ctx, permission, resource)`` without emitting audit logs.
 
@@ -280,6 +370,10 @@ class DefaultPolicyBackend:
             return frozenset()
 
         known_fields = _infer_known_fields(permission, res, all_fields)
+        merged_aliases = _merge_field_aliases(
+            _model_field_aliases(res.obj if res is not None else None),
+            field_aliases,
+        )
         grants = get_membership_grants(
             ctx.tenant,
             ctx.membership,
@@ -312,6 +406,7 @@ class DefaultPolicyBackend:
                 now=now,
                 field_map=field_map,
                 known_fields=known_fields,
+                field_aliases=merged_aliases,
             )
             if not matched:
                 continue
@@ -647,10 +742,17 @@ def permitted_fields(
     resource: ResourceRef | Any = None,
     *,
     all_fields: Iterable[str] | None = None,
+    field_aliases: Mapping[str, Iterable[str]] | None = None,
 ) -> frozenset[str] | None:
     backend = get_policy_backend()
     if isinstance(backend, DefaultPolicyBackend):
-        return backend.permitted_fields(ctx, permission, resource=resource, all_fields=all_fields)
+        return backend.permitted_fields(
+            ctx,
+            permission,
+            resource=resource,
+            all_fields=all_fields,
+            field_aliases=field_aliases,
+        )
     if backend.check(ctx, permission, resource=resource).allowed:
         return None
     return frozenset()

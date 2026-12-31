@@ -105,7 +105,8 @@ def test_assignment_allowed_fields_narrows_and_multiple_grants_union(tenants, un
             allowed_fields=["unit_id"],
         )
         bump_grants_version(tenant_a)
-        assert permitted_fields(ctx, code, rec) == frozenset({"id", "name", "unit_id"})
+        # Grant 2 adds "unit_id" (which aliases FK "unit") -> union includes both
+        assert permitted_fields(ctx, code, rec) == frozenset({"id", "name", "unit", "unit_id"})
 
         # Removing Grant 1 restriction makes it unrestricted (None)
         ra1.allowed_fields = None

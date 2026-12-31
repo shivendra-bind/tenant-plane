@@ -23,11 +23,14 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from django.contrib.postgres.fields import ArrayField
 from django.db.models import BooleanField, JSONField, Model, Q
+from django.utils import timezone
+from django.utils.dateparse import parse_date, parse_datetime
 from django.utils.module_loading import import_string
 
 from tenant_plane import conf
@@ -70,6 +73,10 @@ TargetNamespace = Literal["resource", "subject", "env"]
 
 class ConditionError(ValueError):
     """Raised when a declarative ABAC condition is malformed or references disallowed fields."""
+
+
+class _IncomparableError(TypeError):
+    """Internal signal that an ordering operator compared incompatible types."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,7 +288,7 @@ def _parse_node(
         return PredNode(target_ns=ns, field=field_name, op=op, value=val)
 
     # Shorthand mapping: {"status": "draft", "amount": {"$lte": 100}}
-    leaves: list[PredNode] = []
+    specs: list[tuple[TargetNamespace, str, str, Any, str]] = []
     for raw_key in sorted(raw.keys(), key=str):
         if not isinstance(raw_key, str):
             raise ConditionError(f"Condition keys must be strings, got {raw_key!r}")
@@ -297,19 +304,21 @@ def _parse_node(
                     raise ConditionError(
                         f"Unknown shorthand operator {op_key!r} for field {raw_key!r}"
                     )
-                if leaves:
-                    _check_depth_and_clauses(depth, counter)
-                op = _SHORTHAND_OP_MAP[op_key]
-                parsed_val = _parse_operand(op, raw_val[op_key], field=raw_key)
-                leaves.append(PredNode(target_ns=ns, field=field_name, op=op, value=parsed_val))
+                specs.append((ns, field_name, _SHORTHAND_OP_MAP[op_key], raw_val[op_key], raw_key))
         else:
-            if leaves:
-                _check_depth_and_clauses(depth, counter)
-            parsed_val = _parse_operand("eq", raw_val, field=raw_key)
-            leaves.append(PredNode(target_ns=ns, field=field_name, op="eq", value=parsed_val))
+            specs.append((ns, field_name, "eq", raw_val, raw_key))
 
-    if len(leaves) == 1:
-        return leaves[0]
+    if len(specs) == 1:
+        ns, field_name, op, raw_op_val, raw_key = specs[0]
+        parsed_val = _parse_operand(op, raw_op_val, field=raw_key)
+        return PredNode(target_ns=ns, field=field_name, op=op, value=parsed_val)
+
+    # Multi-leaf shorthand serializes as {"all": [...]}, so account for the wrapper depth/clause.
+    leaves: list[PredNode] = []
+    for ns, field_name, op, raw_op_val, raw_key in specs:
+        _check_depth_and_clauses(depth + 1, counter)
+        parsed_val = _parse_operand(op, raw_op_val, field=raw_key)
+        leaves.append(PredNode(target_ns=ns, field=field_name, op=op, value=parsed_val))
     return AllNode(tuple(leaves))
 
 
@@ -478,33 +487,48 @@ def resolve_env_attr(
     extra = _load_env_extra(ctx) if env_extra is None else env_extra
     if key in extra:
         return extra[key]
+    local_now = timezone.localtime(now) if timezone.is_aware(now) else now
     if key == "is_weekend":
-        return now.weekday() >= 5
+        return local_now.weekday() >= 5
     if key == "weekday":
-        return now.weekday()
+        return local_now.weekday()
     if key == "hour":
-        return now.hour
+        return local_now.hour
     if key == "date_iso":
-        return now.date().isoformat()
+        return local_now.date().isoformat()
     return None
 
 
-def _resolve_operand_value(
+def _resolve_operand_with_missing_refs(
     value: Any,
     *,
     ctx: Context,
     now: datetime,
     env_extra: Mapping[str, Any] | None = None,
-) -> Any:
+) -> tuple[Any, bool]:
+    """Resolve ``$ref`` operands and flag missing scalar refs so they never match NULL."""
     if isinstance(value, RefValue):
-        if value.namespace == "subject":
-            return resolve_subject_attr(ctx, value.key)
-        return resolve_env_attr(ctx, now, value.key, env_extra=env_extra)
-    if isinstance(value, tuple):
-        return tuple(
-            _resolve_operand_value(item, ctx=ctx, now=now, env_extra=env_extra) for item in value
+        resolved = (
+            resolve_subject_attr(ctx, value.key)
+            if value.namespace == "subject"
+            else resolve_env_attr(ctx, now, value.key, env_extra=env_extra)
         )
-    return value
+        return (resolved, resolved is None)
+    if isinstance(value, tuple):
+        kept: list[Any] = []
+        for item in value:
+            if isinstance(item, RefValue):
+                resolved = (
+                    resolve_subject_attr(ctx, item.key)
+                    if item.namespace == "subject"
+                    else resolve_env_attr(ctx, now, item.key, env_extra=env_extra)
+                )
+                if resolved is not None:
+                    kept.append(resolved)
+            else:
+                kept.append(item)
+        return (tuple(kept), False)
+    return (value, False)
 
 
 def resolve_resource_attr(
@@ -536,11 +560,55 @@ def resolve_resource_attr(
     return (False, None)
 
 
+def _coerce_comparable_pair(lhs: Any, rhs: Any) -> tuple[Any, Any]:
+    """Parse ISO date/datetime and UUID strings when compared against typed values."""
+    if isinstance(lhs, UUID) and isinstance(rhs, str):
+        try:
+            return (lhs, UUID(rhs))
+        except ValueError:
+            return (lhs, rhs)
+    if isinstance(rhs, UUID) and isinstance(lhs, str):
+        try:
+            return (UUID(lhs), rhs)
+        except ValueError:
+            return (lhs, rhs)
+    if isinstance(lhs, datetime) and isinstance(rhs, str):
+        parsed_dt = parse_datetime(rhs)
+        if parsed_dt is not None:
+            if timezone.is_aware(lhs) and timezone.is_naive(parsed_dt):
+                parsed_dt = timezone.make_aware(parsed_dt, timezone.get_current_timezone())
+            elif timezone.is_naive(lhs) and timezone.is_aware(parsed_dt):
+                lhs = timezone.make_aware(lhs, timezone.get_current_timezone())
+            return (lhs, parsed_dt)
+        return (lhs, rhs)
+    if isinstance(rhs, datetime) and isinstance(lhs, str):
+        parsed_dt = parse_datetime(lhs)
+        if parsed_dt is not None:
+            if timezone.is_aware(rhs) and timezone.is_naive(parsed_dt):
+                parsed_dt = timezone.make_aware(parsed_dt, timezone.get_current_timezone())
+            elif timezone.is_naive(rhs) and timezone.is_aware(parsed_dt):
+                rhs = timezone.make_aware(rhs, timezone.get_current_timezone())
+            return (parsed_dt, rhs)
+        return (lhs, rhs)
+    if isinstance(lhs, date) and isinstance(rhs, str):
+        parsed_d = parse_date(rhs)
+        if parsed_d is not None:
+            return (lhs, parsed_d)
+        return (lhs, rhs)
+    if isinstance(rhs, date) and isinstance(lhs, str):
+        parsed_d = parse_date(lhs)
+        if parsed_d is not None:
+            return (parsed_d, rhs)
+        return (lhs, rhs)
+    return (lhs, rhs)
+
+
 def _scalar_eq(lhs: Any, rhs: Any) -> bool:
     if lhs is None or rhs is None:
         return lhs is None and rhs is None
     if isinstance(lhs, bool) != isinstance(rhs, bool):
         return False
+    lhs, rhs = _coerce_comparable_pair(lhs, rhs)
     return bool(lhs == rhs)
 
 
@@ -564,6 +632,7 @@ def _eval_op(op: str, lhs: Any, rhs: Any) -> bool:
     if op in _ORDER_OPS:
         if lhs is None or rhs is None or isinstance(lhs, bool) or isinstance(rhs, bool):
             return False
+        lhs, rhs = _coerce_comparable_pair(lhs, rhs)
         try:
             if op == "lt":
                 return bool(lhs < rhs)
@@ -572,8 +641,8 @@ def _eval_op(op: str, lhs: Any, rhs: Any) -> bool:
             if op == "gt":
                 return bool(lhs > rhs)
             return bool(lhs >= rhs)
-        except TypeError:
-            return False
+        except TypeError as exc:
+            raise _IncomparableError(str(exc)) from exc
     if op == "contains":
         if rhs is None or not isinstance(lhs, (list, tuple, set, frozenset)):
             return False
@@ -620,22 +689,29 @@ def _eval_pushed(
             for c in node.children
         )
     assert isinstance(node, PredNode)
-    rhs = _resolve_operand_value(node.value, ctx=ctx, now=now, env_extra=env_extra)
-    if node.target_ns == "env":
-        lhs = resolve_env_attr(ctx, now, node.field, env_extra=env_extra)
+    rhs, ref_missing = _resolve_operand_with_missing_refs(
+        node.value, ctx=ctx, now=now, env_extra=env_extra
+    )
+    if ref_missing and node.op in {"eq", "ne"}:
+        return node.negated
+    try:
+        if node.target_ns == "env":
+            lhs = resolve_env_attr(ctx, now, node.field, env_extra=env_extra)
+            matched = _eval_op(node.op, lhs, rhs)
+            return not matched if node.negated else matched
+        if node.target_ns == "subject":
+            lhs = resolve_subject_attr(ctx, node.field)
+            matched = _eval_op(node.op, lhs, rhs)
+            return not matched if node.negated else matched
+        # Resource attribute leaf
+        found, lhs = resolve_resource_attr(resource, node.field, field_map=field_map)
+        if not found:
+            # Fail closed even under negation when resource or attribute is missing!
+            return ignore_unresolved_resource
         matched = _eval_op(node.op, lhs, rhs)
         return not matched if node.negated else matched
-    if node.target_ns == "subject":
-        lhs = resolve_subject_attr(ctx, node.field)
-        matched = _eval_op(node.op, lhs, rhs)
-        return not matched if node.negated else matched
-    # Resource attribute leaf
-    found, lhs = resolve_resource_attr(resource, node.field, field_map=field_map)
-    if not found:
-        # Fail closed even under negation when resource or attribute is missing!
+    except _IncomparableError:
         return ignore_unresolved_resource
-    matched = _eval_op(node.op, lhs, rhs)
-    return not matched if node.negated else matched
 
 
 def evaluate_condition(
@@ -845,15 +921,22 @@ def _compile_pushed(
             )
         )
     assert isinstance(node, PredNode)
-    rhs = _resolve_operand_value(node.value, ctx=ctx, now=now, env_extra=env_extra)
-    if node.target_ns == "env":
-        lhs = resolve_env_attr(ctx, now, node.field, env_extra=env_extra)
-        matched = _eval_op(node.op, lhs, rhs)
-        return ConstBool(not matched if node.negated else matched)
-    if node.target_ns == "subject":
-        lhs = resolve_subject_attr(ctx, node.field)
-        matched = _eval_op(node.op, lhs, rhs)
-        return ConstBool(not matched if node.negated else matched)
+    rhs, ref_missing = _resolve_operand_with_missing_refs(
+        node.value, ctx=ctx, now=now, env_extra=env_extra
+    )
+    if ref_missing and node.op in {"eq", "ne"}:
+        return ConstBool(node.negated)
+    try:
+        if node.target_ns == "env":
+            lhs = resolve_env_attr(ctx, now, node.field, env_extra=env_extra)
+            matched = _eval_op(node.op, lhs, rhs)
+            return ConstBool(not matched if node.negated else matched)
+        if node.target_ns == "subject":
+            lhs = resolve_subject_attr(ctx, node.field)
+            matched = _eval_op(node.op, lhs, rhs)
+            return ConstBool(not matched if node.negated else matched)
+    except _IncomparableError:
+        return ConstBool(False)
     return _compile_resource_leaf_to_q(node, rhs=rhs, model=model, field_map=field_map)
 
 
