@@ -65,8 +65,10 @@ design-level review of the code on `master`, not an external audit.
 
 - **Superuser and owner database roles bypass RLS.** The application must connect as a role that
   does not own the tables and lacks `BYPASSRLS`. `tenant_plane_check_rls` fails when it does.
-  Dev, test and CI roles are superusers here, so RLS behaviour is tested with a dedicated
-  non-owner role (`tp_app_role`).
+  Migrations should run as a third role that owns the tables but is not a superuser; see the
+  README. pytest connects as a superuser here, so RLS behaviour is tested with a dedicated
+  non-owner role (`tp_app_role`), and the migrations with a restricted owner
+  (`tests/security/test_migrator_role.py`).
 - **A compromised application or database credential** defeats every layer. The package limits
   mistakes, not a hostile operator.
 - **Authentication.** Login, MFA, session fixation, password policy and token issuance are the
@@ -96,7 +98,8 @@ design-level review of the code on `master`, not an external audit.
 
 ## 5. Host-app checklist
 
-1. Connect as a non-owner, non-`BYPASSRLS` role; run `tenant_plane_check_rls` in CI.
+1. Connect as a non-owner, non-`BYPASSRLS` role; run `tenant_plane_check_rls` in CI. Migrate as
+   the owner, which is not a superuser, and never make the application role a member of it.
 2. Add `EnableTenantRLS("app.Model")` for every scoped model.
 3. `EnableTenantRLS` adds the tenant-matched unit foreign key. For tables that ran it before it did,
    add `AddTenantUnitConstraints("app.Model")` in a new migration.

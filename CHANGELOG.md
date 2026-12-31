@@ -23,4 +23,6 @@ Initial open-source beta release under the MIT license.
 - **`tenant_plane.contrib.allauth`**: `TenantPlaneAccountAdapter`, `select_membership()`, and invitation acceptance helper for `django-allauth`.
 - **`tenant_plane.testing`**: Pytest plugin (`tp_world`, `tp_app_role`) and `IsolationConformance` suite for host applications.
 - **Examples**: Runnable `examples/ums` and `examples/saas` (with `django-allauth`, membership chooser, and non-owner RLS role) consumer projects.
+- **Database roles**: Documented and tested split into superuser, migrator (restricted table owner) and application role, used by the development database and the SaaS example.
+- **Unit foreign keys** added by `EnableTenantRLS` and `AddTenantUnitConstraints` are checked against existing rows also when the migrating role is not a superuser. Databases migrated that way with an earlier build may hold rows that were never checked.
 - **Documentation**: Architecture guide, threat model, and OIDC integration guide.

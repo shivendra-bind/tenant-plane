@@ -77,20 +77,40 @@ class EnableTenantRLS(Operation):
             orgunit_table = schema_editor.quote_name(unit_field.related_model._meta.db_table)
             name = self._unit_fk_constraint_name(model._meta.db_table, unit_field.column)
             name_literal = name.replace("'", "''")
+            orgunit_literal = orgunit_table.replace("'", "''")
+            # Postgres checks existing rows with a query that forced RLS also applies to when the
+            # owner is a plain role. It would see no rows and accept the key whatever they hold, so
+            # FORCE is lifted for this one statement, which restores it or rolls back as a whole.
             schema_editor.execute(
                 f"""
                 DO $$
+                DECLARE
+                    forced regclass[];
+                    target regclass;
                 BEGIN
                     IF NOT EXISTS (
                         SELECT 1 FROM pg_constraint
                         WHERE conname = '{name_literal}'
                           AND conrelid = to_regclass('{table_literal}')
                     ) THEN
+                        SELECT coalesce(array_agg(c.oid::regclass), '{{}}') INTO forced
+                        FROM pg_class c
+                        WHERE c.oid IN (
+                                to_regclass('{table_literal}'), to_regclass('{orgunit_literal}')
+                            )
+                          AND c.relforcerowsecurity
+                          AND pg_has_role(current_user, c.relowner, 'USAGE');
+                        FOREACH target IN ARRAY forced LOOP
+                            EXECUTE 'ALTER TABLE ' || target || ' NO FORCE ROW LEVEL SECURITY';
+                        END LOOP;
                         ALTER TABLE {table}
                         ADD CONSTRAINT {schema_editor.quote_name(name)}
                         FOREIGN KEY ({tenant_column}, {unit_col})
                         REFERENCES {orgunit_table} (tenant_id, id)
                         DEFERRABLE INITIALLY DEFERRED;
+                        FOREACH target IN ARRAY forced LOOP
+                            EXECUTE 'ALTER TABLE ' || target || ' FORCE ROW LEVEL SECURITY';
+                        END LOOP;
                     END IF;
                 END $$;
                 """
