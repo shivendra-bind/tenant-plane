@@ -774,7 +774,7 @@ def test_expire_invitations_multi_tenant_and_management_command(
 ):
     w = delegation_world
     past_end = MID
-    future_end = T1
+    future_end = max(T1, datetime.now(tz=UTC) + timedelta(days=30))
 
     role_b = Role.objects.create(tenant=w["tenant_b"], name="Tenant B Guest")
 
