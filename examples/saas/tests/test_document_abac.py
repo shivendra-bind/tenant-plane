@@ -278,3 +278,37 @@ def test_viewer_read_redacts_created_at_and_hides_drafts(doc_world: dict[str, An
     )
     assert patch_resp.status_code == 200
     assert patch_resp.json()["is_locked"] is True
+
+
+def test_document_write_payload_cannot_break_out_of_the_tenant(doc_world: dict[str, Any]) -> None:
+    tenant_model = apps.get_model("tenant_plane_tenancy", "Tenant")
+    membership_model = apps.get_model("tenant_plane_org", "Membership")
+    globex = tenant_model.objects.create(slug="globex", name="Globex", status="active")
+    globex_root = create_unit(tenant=globex, kind="account", name="Globex")
+    with context(globex):
+        foreign = membership_model.objects.create(
+            user=get_user_model().objects.create(username="globex_user"),
+            tenant=globex,
+            unit=globex_root,
+            kind="employee",
+            status="active",
+        )
+    client = _client_for(doc_world["u_admin"], doc_world["m_admin"])
+    doc = doc_world["published"]
+
+    def send(method: str, path: str, data: dict[str, Any]) -> int:
+        response = getattr(client, method)(
+            path, json.dumps(data), content_type="application/json", HTTP_HOST=ACME_HOST
+        )
+        return int(response.status_code)
+
+    detail = f"/workspaces/documents/{doc.pk}/"
+    assert send("patch", detail, {"creator_id": foreign.pk}) == 403
+    create = {"unit_id": doc_world["brand_a"].pk, "title": "x", "creator_id": foreign.pk}
+    assert send("post", "/workspaces/documents/", create) == 403
+    assert send("patch", detail, {"is_locked": "maybe"}) == 400
+    assert send("patch", detail, {"foo": 1, "save": "x", "title": "Renamed"}) == 200
+
+    with context(doc_world["acme"]):
+        doc.refresh_from_db()
+    assert (doc.title, doc.creator_id) == ("Renamed", doc_world["m_editor"].pk)

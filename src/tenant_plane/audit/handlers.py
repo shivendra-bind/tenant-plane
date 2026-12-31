@@ -431,6 +431,8 @@ def handle_role_permissions_changed(
     field: str,
     action: str,
     permission_codes: list[str] | tuple[str, ...] = (),
+    old_policy_rules: list[Any] | None = None,
+    new_policy_rules: list[Any] | None = None,
     **kwargs: Any,
 ) -> None:
     if not conf.get("AUDIT_ENABLED"):
@@ -449,6 +451,9 @@ def handle_role_permissions_changed(
             "permission_codes": [str(code) for code in permission_codes],
         },
     }
+    if field == "policy_rules":
+        record["payload"]["old_policy_rules"] = old_policy_rules
+        record["payload"]["new_policy_rules"] = new_policy_rules
     get_audit_writer().write_change(record)
 
 

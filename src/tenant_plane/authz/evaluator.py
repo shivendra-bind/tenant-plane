@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
+from django.db.models import Model
 from django.utils.module_loading import import_string
 
 from tenant_plane import conf
@@ -114,13 +115,14 @@ def resolve_resource_spec(
     permission: str,
     resource: ResourceRef | None = None,
 ) -> ResourceSpec | None:
+    """Return the spec for ``resource`` registered by the namespace that owns ``permission``."""
+    parts = permission.split(".")
     if resource is not None:
-        spec = registry.get_resource(resource.type)
+        spec = registry.get_resource(resource.type, namespace=parts[0])
         if spec is not None:
             return spec
-    parts = permission.split(".")
     if len(parts) == 3:
-        return registry.get_resource(parts[1])
+        return registry.get_resource(parts[1], namespace=parts[0])
     return None
 
 
@@ -157,6 +159,23 @@ def _expand_fields(
         if alias_group:
             expanded.update(alias_group)
     return frozenset(expanded)
+
+
+def _expand_denied_fields(
+    fields: frozenset[str],
+    field_aliases: Mapping[str, frozenset[str]] | None,
+    resource: ResourceRef | None,
+) -> frozenset[str]:
+    """Expand denied fields, covering both names of a foreign key (``unit`` and ``unit_id``).
+
+    Without a model instance there is no way to know which names are foreign keys, so every
+    denied name also denies its counterpart.
+    """
+    expanded = _expand_fields(fields, field_aliases)
+    if resource is not None and isinstance(resource.obj, Model):
+        return expanded
+    counterparts = {f.removesuffix("_id") if f.endswith("_id") else f"{f}_id" for f in expanded}
+    return expanded | counterparts
 
 
 def evaluate_grant_fields(
@@ -239,7 +258,7 @@ def evaluate_grant_fields(
         else:
             allow_fields = allow_fields & expanded_grant_fields
 
-    frozen_denied = _expand_fields(frozenset(denied_fields), field_aliases)
+    frozen_denied = _expand_denied_fields(frozenset(denied_fields), field_aliases, resource)
     if frozen_denied:
         if allow_fields is not None:
             allow_fields = allow_fields - frozen_denied
@@ -357,6 +376,7 @@ def check_global_condition(
     now: datetime,
     *,
     field_map: Mapping[str, str] | None = None,
+    ignore_unresolved_resource: bool = False,
 ) -> str | None:
     cond = registry.get_condition(permission)
     if not cond:
@@ -367,6 +387,8 @@ def check_global_condition(
         resource=resource,
         now=now,
         field_map=field_map,
+        ignore_unresolved_resource=ignore_unresolved_resource,
+        undecidable=False,
     ):
         return "condition_denied"
     return None

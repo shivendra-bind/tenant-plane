@@ -231,6 +231,10 @@ Any failing step denies:
 
 ### 7.3 List filtering
 
+A condition predicate that cannot be decided (a `$ref` that resolves to nothing, or a value that does not fit the column) counts as "no" in a rule that gives access and "yes" in a rule that denies it, with or without `not`. Operands are converted to the column's type first, so `check` and `scope_queryset` compare the same values. `$lt`/`$gt` on text order by character code, not by the database locale; an index serves them only if it uses `COLLATE "C"`. Foreign keys may be named either way (`unit` or `unit_id`).
+
+`prepare_create`, `prepare_update` and the DRF `TenantPlaneSerializerMixin` evaluate rules on the values that would be stored. They drop fields the member may not write, refuse related rows of another tenant with `AuthorizationError`, and the two service helpers raise Django's `ValidationError` for a value that does not fit its field. In DRF, creates are checked by the serializer automatically only while the view keeps DRF's own `create` and `perform_create`; a view that overrides either sets `defer_create_check_to_serializer = True`, or needs a grant that covers the whole tenant.
+
 `scope_queryset` compiles matching assignments' scope bounds (unit-path prefixes, exact unit ids, explicit resource ids) AND declarative ABAC conditions (`RoleAssignment.conditions`, `Role.policy_rules` allow and row-level deny rules, and permission-level `conditions`) into a single Django `Q` with partial evaluation of `env.*`/`subject.*` attributes and exact PostgreSQL `NULL` parity. List endpoints must use it. Per-row checks are for detail and write paths only.
 
 ### 7.4 Caching

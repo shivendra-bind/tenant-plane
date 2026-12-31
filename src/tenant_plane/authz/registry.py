@@ -48,7 +48,8 @@ class PermissionRegistry:
     def __init__(self) -> None:
         self._namespaces: dict[str, set[str]] = {}
         self._permissions: dict[str, PermissionSpec] = {}
-        self._resources: dict[str, tuple[str, ResourceSpec]] = {}
+        # Keyed by (namespace, resource_type): two apps may each have a "document".
+        self._resources: dict[tuple[str, str], ResourceSpec] = {}
         self._role_templates: dict[str, tuple[str, RoleTemplateSpec]] = {}
         self._predicates: dict[str, tuple[str, Predicate]] = {}
         self._conditions: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -87,26 +88,20 @@ class PermissionRegistry:
             seen_codes.add(spec.code)
             new_permissions[spec.code] = spec
 
-        new_resources: dict[str, tuple[str, ResourceSpec]] = {}
+        new_resources: dict[tuple[str, str], ResourceSpec] = {}
         for item_spec in resources:
-            if (
-                item_spec.resource_type in self._resources
-                or item_spec.resource_type in new_resources
-            ):
+            resource_key = (namespace, item_spec.resource_type)
+            if resource_key in new_resources:
                 raise ValueError(f"Duplicate resource spec {item_spec.resource_type!r}")
-            new_resources[item_spec.resource_type] = (namespace, item_spec)
+            new_resources[resource_key] = item_spec
 
         known_codes = set(self._permissions) | seen_codes
-        known_resources: dict[str, ResourceSpec] = {
-            rt: rs for rt, (_, rs) in self._resources.items()
-        }
-        for rt, (_, rs) in new_resources.items():
-            known_resources[rt] = rs
+        known_resources = {**self._resources, **new_resources}
 
         def _resource_spec_for_perm(perm_code: str) -> ResourceSpec | None:
             parts = perm_code.split(".")
             if len(parts) == 3:
-                return known_resources.get(parts[1])
+                return known_resources.get((parts[0], parts[1]))
             return None
 
         new_templates: dict[str, tuple[str, RoleTemplateSpec]] = {}
@@ -239,8 +234,8 @@ class PermissionRegistry:
         codes = self._namespaces.pop(namespace, set())
         for code in codes:
             self._permissions.pop(code, None)
-        for key in [k for k, (ns, _) in self._resources.items() if ns == namespace]:
-            self._resources.pop(key, None)
+        for resource_key in [k for k in self._resources if k[0] == namespace]:
+            self._resources.pop(resource_key, None)
         for key in [k for k, (ns, _) in self._role_templates.items() if ns == namespace]:
             self._role_templates.pop(key, None)
         for key in [k for k, (ns, _) in self._predicates.items() if ns == namespace]:
@@ -262,9 +257,17 @@ class PermissionRegistry:
     def all_permissions(self) -> tuple[PermissionSpec, ...]:
         return tuple(self._permissions.values())
 
-    def get_resource(self, resource_type: str) -> ResourceSpec | None:
-        entry = self._resources.get(resource_type)
-        return entry[1] if entry is not None else None
+    def get_resource(
+        self, resource_type: str, *, namespace: str | None = None
+    ) -> ResourceSpec | None:
+        """Return the spec ``namespace`` registered for ``resource_type``.
+
+        Without ``namespace``, return the spec only if a single app registered that type.
+        """
+        if namespace is not None:
+            return self._resources.get((namespace, resource_type))
+        matches = [spec for (_, rt), spec in self._resources.items() if rt == resource_type]
+        return matches[0] if len(matches) == 1 else None
 
     def get_predicate(self, code: str) -> Predicate | None:
         entry = self._predicates.get(code)

@@ -16,19 +16,42 @@ Safety invariants:
   ``(ctx, now)`` time so SQL compilation never touches non-column attributes.
 - Negation is pushed to leaves via De Morgan's laws with explicit PostgreSQL ``NULL`` handling
   so ``scope_queryset()`` matches per-row ``check()`` identically on nullable columns.
+- Operands are converted to the model column's type once, for both the evaluator and SQL.
+- A predicate that cannot be decided (missing ``$ref``, wrong type) is "no" for a rule that gives
+  access and "yes" for a rule that denies it, whatever the operator and with or without ``not``.
 """
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
+from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
-from django.db.models import BooleanField, JSONField, Model, Q
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db.models import (
+    BooleanField,
+    CharField,
+    DateTimeField,
+    DecimalField,
+    F,
+    FloatField,
+    ForeignKey,
+    IntegerField,
+    JSONField,
+    Model,
+    Q,
+    TextField,
+    UUIDField,
+)
+from django.db.models.functions import Collate
+from django.db.models.lookups import GreaterThan, GreaterThanOrEqual, LessThan, LessThanOrEqual
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
 from django.utils.module_loading import import_string
@@ -53,6 +76,12 @@ _OPPOSITE_ORDER_OP: dict[str, str] = {
     "lte": "gt",
     "gt": "lte",
     "gte": "lt",
+}
+_ORDER_LOOKUPS: dict[str, Any] = {
+    "lt": LessThan,
+    "lte": LessThanOrEqual,
+    "gt": GreaterThan,
+    "gte": GreaterThanOrEqual,
 }
 _BUILTIN_SUBJECT_KEYS = frozenset(
     {
@@ -499,36 +528,197 @@ def resolve_env_attr(
     return None
 
 
-def _resolve_operand_with_missing_refs(
-    value: Any,
+class _UndecidableError(Exception):
+    """An operand or stored value that cannot be compared (missing ``$ref``, wrong type)."""
+
+
+class _Never:
+    """An operand that is well-defined but equals no value of the column (e.g. bool vs int)."""
+
+
+_NEVER = _Never()
+
+
+@dataclass(frozen=True, slots=True)
+class _Operand:
+    value: Any
+    # True when some items of an ``in``/``nin`` list were dropped because they are undecidable.
+    partial: bool = False
+
+
+def _find_concrete_field(model: type[Model], orm_col: str) -> Any | None:
+    if orm_col == "pk":
+        return model._meta.pk
+    for f in model._meta.concrete_fields:
+        if f.name == orm_col or getattr(f, "attname", None) == orm_col:
+            return f
+    return None
+
+
+def _follow_foreign_key(django_field: Any, value: Any) -> tuple[Any, Any]:
+    """Reduce a foreign key to the column it points at, and a related instance to its key."""
+    while isinstance(django_field, ForeignKey):
+        django_field = django_field.target_field
+        if isinstance(value, Model):
+            value = getattr(value, django_field.attname, value.pk)
+    return (django_field, value)
+
+
+def _aware_like_storage(value: datetime) -> datetime:
+    """Match the awareness Django uses when it stores ``value``."""
+    if settings.USE_TZ and timezone.is_naive(value):
+        return timezone.make_aware(value, timezone.get_default_timezone())
+    if not settings.USE_TZ and timezone.is_aware(value):
+        return timezone.make_naive(value, timezone.get_default_timezone())
+    return value
+
+
+def _to_field_python(django_field: Any, value: Any) -> Any:
+    try:
+        converted = django_field.to_python(value)
+    except (DjangoValidationError, ValueError, TypeError, ArithmeticError, AttributeError) as exc:
+        raise _UndecidableError(str(exc)) from exc
+    if isinstance(converted, datetime) and isinstance(django_field, DateTimeField):
+        return _aware_like_storage(converted)
+    return converted
+
+
+def _convert_stored(django_field: Any, value: Any) -> Any:
+    """Read an instance's attribute the way the column would store it."""
+    django_field, value = _follow_foreign_key(django_field, value)
+    if value is None:
+        return None
+    if hasattr(value, "resolve_expression"):
+        raise _UndecidableError("database expression")
+    if isinstance(value, datetime) and isinstance(django_field, DateTimeField):
+        return _aware_like_storage(value)
+    return _to_field_python(django_field, value)
+
+
+def _convert_number(value: Any) -> Decimal:
+    try:
+        number = value if isinstance(value, Decimal) else Decimal(str(value).strip())
+    except ArithmeticError as exc:
+        raise _UndecidableError(f"{value!r} is not a number") from exc
+    if not number.is_finite():
+        raise _UndecidableError(f"{value!r} is not a finite number")
+    return number
+
+
+def _convert_operand(django_field: Any, value: Any, *, op: str) -> Any:
+    """Read a condition operand as a value of ``django_field``'s column.
+
+    Shared by the in-memory evaluator and the SQL compiler, so both compare the same value.
+    Raises ``_UndecidableError`` when the operand does not fit the column at all.
+    """
+    django_field, value = _follow_foreign_key(django_field, value)
+    if isinstance(value, Model):
+        value = value.pk
+    if value is None or isinstance(django_field, (JSONField, ArrayField)):
+        return value
+    if isinstance(value, bool) != isinstance(django_field, BooleanField):
+        return _NEVER
+    if isinstance(value, bool):
+        return value
+    if isinstance(django_field, IntegerField):
+        number = _convert_number(value)
+        if number == number.to_integral_value():
+            return int(number)
+        if op in {"lt", "gte"}:
+            return math.ceil(number)
+        if op in {"gt", "lte"}:
+            return math.floor(number)
+        return _NEVER
+    if isinstance(django_field, DecimalField):
+        return _convert_number(value)
+    if isinstance(django_field, FloatField):
+        return float(_convert_number(value))
+    if isinstance(django_field, (CharField, TextField)):
+        if isinstance(value, (date, datetime)):
+            return value.isoformat()
+        if not isinstance(value, (str, int, float, Decimal, UUID)):
+            raise _UndecidableError(f"{value!r} is not text")
+        return str(value)
+    if isinstance(django_field, UUIDField) and not isinstance(value, (str, UUID)):
+        raise _UndecidableError(f"{value!r} is not a UUID")
+    if isinstance(django_field, DateTimeField):
+        try:
+            parsed = parse_datetime(value) if isinstance(value, str) else value
+            if parsed is None:
+                parsed = parse_date(value)
+        except (ValueError, TypeError) as exc:
+            raise _UndecidableError(str(exc)) from exc
+        if isinstance(parsed, date) and not isinstance(parsed, datetime):
+            parsed = datetime(parsed.year, parsed.month, parsed.day)
+        if not isinstance(parsed, datetime):
+            raise _UndecidableError(f"{value!r} is not a datetime")
+        return _aware_like_storage(parsed)
+    return _to_field_python(django_field, value)
+
+
+def _resolve_operand(
+    node: PredNode,
     *,
     ctx: Context,
     now: datetime,
-    env_extra: Mapping[str, Any] | None = None,
-) -> tuple[Any, bool]:
-    """Resolve ``$ref`` operands and flag missing scalar refs so they never match NULL."""
-    if isinstance(value, RefValue):
-        resolved = (
-            resolve_subject_attr(ctx, value.key)
-            if value.namespace == "subject"
-            else resolve_env_attr(ctx, now, value.key, env_extra=env_extra)
-        )
-        return (resolved, resolved is None)
-    if isinstance(value, tuple):
-        kept: list[Any] = []
+    env_extra: Mapping[str, Any],
+    django_field: Any | None,
+) -> _Operand:
+    """Resolve ``$ref`` values and convert the operand to the type of ``django_field``.
+
+    A ``$ref`` that resolves to nothing never equals ``NULL``: it raises ``_UndecidableError``
+    whatever the operator is, so the caller can pick the safe answer for its kind of rule.
+    """
+
+    def scalar(raw: Any) -> Any:
+        if isinstance(raw, RefValue):
+            raw = (
+                resolve_subject_attr(ctx, raw.key)
+                if raw.namespace == "subject"
+                else resolve_env_attr(ctx, now, raw.key, env_extra=env_extra)
+            )
+            if raw is None:
+                raise _UndecidableError("missing reference")
+        return raw
+
+    value = scalar(node.value)
+    if node.op == "isnull":
+        if not isinstance(value, bool):
+            raise _UndecidableError("isnull needs a boolean")
+        return _Operand(value)
+    if node.op in {"in", "nin"}:
+        if not isinstance(value, (tuple, list, set, frozenset)):
+            raise _UndecidableError(f"{node.op} needs a list")
+        items: list[Any] = []
         for item in value:
-            if isinstance(item, RefValue):
-                resolved = (
-                    resolve_subject_attr(ctx, item.key)
-                    if item.namespace == "subject"
-                    else resolve_env_attr(ctx, now, item.key, env_extra=env_extra)
-                )
-                if resolved is not None:
-                    kept.append(resolved)
-            else:
-                kept.append(item)
-        return (tuple(kept), False)
-    return (value, False)
+            try:
+                resolved = scalar(item)
+                if django_field is not None:
+                    resolved = _convert_operand(django_field, resolved, op=node.op)
+            except _UndecidableError:
+                continue
+            items.append(resolved)
+        return _Operand(tuple(items), partial=len(items) < len(value))
+    if django_field is None:
+        return _Operand(value)
+    if node.op == "contains":
+        base_field = getattr(django_field, "base_field", None)
+        if value is None or base_field is None:
+            return _Operand(value)
+        return _Operand(_convert_operand(base_field, value, op="eq"))
+    return _Operand(_convert_operand(django_field, value, op=node.op))
+
+
+def _resource_model_field(
+    resource: ResourceRef | None,
+    field: str,
+    field_map: Mapping[str, str] | None,
+) -> Any | None:
+    """Return the Django field behind a resource condition field, if the resource is a model."""
+    if resource is None or not isinstance(resource.obj, Model):
+        return None
+    attr = field_map.get(field, field) if field_map else field
+    return _find_concrete_field(type(resource.obj), attr)
 
 
 def resolve_resource_attr(
@@ -537,7 +727,11 @@ def resolve_resource_attr(
     *,
     field_map: Mapping[str, str] | None = None,
 ) -> tuple[bool, Any]:
-    """Return ``(found, value)`` for ``resource.<field>`` without traversing joins."""
+    """Return ``(found, value)`` for ``resource.<field>`` without traversing joins.
+
+    On a model instance a foreign key yields its key (``unit`` reads ``unit_id``), and values are
+    read as the column would store them. A value the column cannot hold counts as not found.
+    """
     if resource is None:
         return (False, None)
     attr = field_map.get(field, field) if field_map else field
@@ -547,6 +741,12 @@ def resolve_resource_attr(
             if attr in obj:
                 return (True, obj[attr])
             return (False, None)
+        django_field = _resource_model_field(resource, field, field_map)
+        if django_field is not None:
+            try:
+                return (True, _convert_stored(django_field, getattr(obj, django_field.attname)))
+            except _UndecidableError:
+                return (False, None)
         if hasattr(obj, attr):
             return (True, getattr(obj, attr))
         return (False, None)
@@ -562,6 +762,10 @@ def resolve_resource_attr(
 
 def _coerce_comparable_pair(lhs: Any, rhs: Any) -> tuple[Any, Any]:
     """Parse ISO date/datetime and UUID strings when compared against typed values."""
+    if isinstance(lhs, Model):
+        lhs = lhs.pk
+    if isinstance(rhs, Model):
+        rhs = rhs.pk
     if isinstance(lhs, UUID) and isinstance(rhs, str):
         try:
             return (lhs, UUID(rhs))
@@ -630,7 +834,7 @@ def _eval_op(op: str, lhs: Any, rhs: Any) -> bool:
             return False
         return not any(_scalar_eq(lhs, item) for item in rhs)
     if op in _ORDER_OPS:
-        if lhs is None or rhs is None or isinstance(lhs, bool) or isinstance(rhs, bool):
+        if lhs is None or rhs is None or isinstance(lhs, bool) or isinstance(rhs, (bool, _Never)):
             return False
         lhs, rhs = _coerce_comparable_pair(lhs, rhs)
         try:
@@ -650,6 +854,18 @@ def _eval_op(op: str, lhs: Any, rhs: Any) -> bool:
     return False
 
 
+def _decide_leaf(node: PredNode, lhs: Any, operand: _Operand) -> bool:
+    """Evaluate one predicate, raising ``_UndecidableError`` if it has no definite answer."""
+    try:
+        matched = _eval_op(node.op, lhs, operand.value)
+    except _IncomparableError as exc:
+        raise _UndecidableError(str(exc)) from exc
+    # A dropped list item can only be ignored if one of the others already settles the answer.
+    if operand.partial and matched is not (node.op == "in"):
+        raise _UndecidableError("undecidable list item")
+    return not matched if node.negated else matched
+
+
 def _eval_pushed(
     node: ConditionNode,
     *,
@@ -658,6 +874,7 @@ def _eval_pushed(
     now: datetime,
     field_map: Mapping[str, str] | None,
     ignore_unresolved_resource: bool,
+    undecidable: bool,
     env_extra: Mapping[str, Any],
 ) -> bool:
     if isinstance(node, ConstBool):
@@ -671,6 +888,7 @@ def _eval_pushed(
                 now=now,
                 field_map=field_map,
                 ignore_unresolved_resource=ignore_unresolved_resource,
+                undecidable=undecidable,
                 env_extra=env_extra,
             )
             for c in node.children
@@ -684,34 +902,35 @@ def _eval_pushed(
                 now=now,
                 field_map=field_map,
                 ignore_unresolved_resource=ignore_unresolved_resource,
+                undecidable=undecidable,
                 env_extra=env_extra,
             )
             for c in node.children
         )
     assert isinstance(node, PredNode)
-    rhs, ref_missing = _resolve_operand_with_missing_refs(
-        node.value, ctx=ctx, now=now, env_extra=env_extra
-    )
-    if ref_missing and node.op in {"eq", "ne"}:
-        return node.negated
     try:
+        operand = _resolve_operand(
+            node,
+            ctx=ctx,
+            now=now,
+            env_extra=env_extra,
+            django_field=(
+                _resource_model_field(resource, node.field, field_map)
+                if node.target_ns == "resource"
+                else None
+            ),
+        )
         if node.target_ns == "env":
             lhs = resolve_env_attr(ctx, now, node.field, env_extra=env_extra)
-            matched = _eval_op(node.op, lhs, rhs)
-            return not matched if node.negated else matched
-        if node.target_ns == "subject":
+        elif node.target_ns == "subject":
             lhs = resolve_subject_attr(ctx, node.field)
-            matched = _eval_op(node.op, lhs, rhs)
-            return not matched if node.negated else matched
-        # Resource attribute leaf
-        found, lhs = resolve_resource_attr(resource, node.field, field_map=field_map)
-        if not found:
-            # Fail closed even under negation when resource or attribute is missing!
-            return ignore_unresolved_resource
-        matched = _eval_op(node.op, lhs, rhs)
-        return not matched if node.negated else matched
-    except _IncomparableError:
-        return ignore_unresolved_resource
+        else:
+            found, lhs = resolve_resource_attr(resource, node.field, field_map=field_map)
+            if not found:
+                return ignore_unresolved_resource
+        return _decide_leaf(node, lhs, operand)
+    except _UndecidableError:
+        return undecidable
 
 
 def evaluate_condition(
@@ -722,8 +941,15 @@ def evaluate_condition(
     now: datetime,
     field_map: Mapping[str, str] | None = None,
     ignore_unresolved_resource: bool = False,
+    undecidable: bool | None = None,
 ) -> bool:
-    """Evaluate a declarative ABAC condition in memory against ``(ctx, resource, now)``."""
+    """Evaluate a declarative ABAC condition in memory against ``(ctx, resource, now)``.
+
+    ``ignore_unresolved_resource`` is the answer for a predicate whose resource value is missing,
+    and ``undecidable`` (the same unless given) the answer for one that cannot be compared: a
+    ``$ref`` that resolves to nothing, or a value of the wrong type. Both apply regardless of
+    negation, so pass ``False`` for a rule that gives access and ``True`` for one that denies it.
+    """
     node = parse_condition(raw_or_node)
     pushed = _push_negations(node)
     env_extra = _load_env_extra(ctx)
@@ -734,125 +960,91 @@ def evaluate_condition(
         now=now,
         field_map=field_map,
         ignore_unresolved_resource=ignore_unresolved_resource,
+        undecidable=ignore_unresolved_resource if undecidable is None else undecidable,
         env_extra=env_extra,
     )
 
 
-def _find_concrete_field(model: type[Model], orm_col: str) -> Any | None:
-    if orm_col == "pk":
-        return model._meta.pk
-    for f in model._meta.concrete_fields:
-        if f.name == orm_col or getattr(f, "attname", None) == orm_col:
-            return f
-    return None
+def _order_q(django_field: Any, orm_col: str, op: str, rhs: Any) -> Q:
+    """Compile an ordering comparison, ordering text by character code as Python does.
 
-
-def _is_bool_compatible(django_field: Any, value: Any) -> bool:
-    """Reject bool-vs-non-bool mismatches that Django would otherwise coerce (e.g. True -> 1)."""
-    if value is None or isinstance(django_field, JSONField):
-        return True
-    return isinstance(value, bool) == isinstance(django_field, BooleanField)
+    The database's own locale may sort ``eu`` before ``True``, so a list would show other rows
+    than ``check()`` allows. The ``C`` collation exists in every PostgreSQL database.
+    """
+    column, _ = _follow_foreign_key(django_field, None)
+    if isinstance(column, (CharField, TextField)):
+        return Q(_ORDER_LOOKUPS[op](Collate(F(django_field.attname), "C"), rhs))
+    return Q(**{f"{orm_col}__{op}": rhs})
 
 
 def _compile_resource_leaf_to_q(
     node: PredNode,
     *,
-    rhs: Any,
-    model: type[Model],
-    field_map: Mapping[str, str] | None,
+    operand: _Operand,
+    orm_col: str,
+    django_field: Any,
+    undecidable: bool,
 ) -> ConstBool | Q:
-    orm_col = field_map.get(node.field, node.field) if field_map else node.field
-    if "__" in orm_col:
-        return ConstBool(False)
-    django_field = _find_concrete_field(model, orm_col)
-    if django_field is None:
-        return ConstBool(False)
     is_nullable = bool(getattr(django_field, "null", False))
-
+    is_null = Q(**{f"{orm_col}__isnull": True})
+    rhs = operand.value
     op = node.op
     negated = node.negated
 
-    # Fold negation into equivalent operator for eq/ne/in/nin/isnull
-    if negated:
-        if op == "eq":
-            op, negated = "ne", False
-        elif op == "ne":
-            op, negated = "eq", False
-        elif op == "in":
-            op, negated = "nin", False
-        elif op == "nin":
-            op, negated = "in", False
-        elif op == "isnull":
-            if not isinstance(rhs, bool):
-                return ConstBool(True)
-            op, rhs, negated = "isnull", not rhs, False
+    if op == "isnull":
+        return Q(**{f"{orm_col}__isnull": rhs is not negated})
+
+    # Fold negation into the equivalent operator
+    if negated and op in {"eq", "ne", "in", "nin"}:
+        op = {"eq": "ne", "ne": "eq", "in": "nin", "nin": "in"}[op]
+        negated = False
 
     if op == "eq":
         if rhs is None:
-            return Q(**{f"{orm_col}__isnull": True})
-        if not _is_bool_compatible(django_field, rhs):
-            return ConstBool(False)
-        return Q(**{orm_col: rhs})
+            return is_null
+        return ConstBool(False) if rhs is _NEVER else Q(**{orm_col: rhs})
 
     if op == "ne":
         if rhs is None:
-            return Q(**{f"{orm_col}__isnull": False})
-        if not _is_bool_compatible(django_field, rhs):
+            return ~is_null
+        if rhs is _NEVER:
             return ConstBool(True)
         base = ~Q(**{orm_col: rhs})
-        return (base | Q(**{f"{orm_col}__isnull": True})) if is_nullable else base
+        return (base | is_null) if is_nullable else base
 
-    if op == "isnull":
-        if not isinstance(rhs, bool):
-            return ConstBool(False)
-        return Q(**{f"{orm_col}__isnull": rhs})
-
-    if op == "in":
-        if not isinstance(rhs, (tuple, list, set, frozenset)) or not rhs:
-            return ConstBool(False)
+    if op in {"in", "nin"}:
+        # A row matching none of the known items is undecidable if an item was dropped.
+        if operand.partial and undecidable is (op == "in"):
+            return ConstBool(undecidable)
         has_none = any(item is None for item in rhs)
-        non_null = [
-            item for item in rhs if item is not None and _is_bool_compatible(django_field, item)
-        ]
-        if non_null and has_none:
-            return Q(**{f"{orm_col}__in": non_null}) | Q(**{f"{orm_col}__isnull": True})
+        non_null = [item for item in rhs if item is not None and item is not _NEVER]
+        if op == "in":
+            return or_q(
+                Q(**{f"{orm_col}__in": non_null}) if non_null else ConstBool(False),
+                is_null if has_none else ConstBool(False),
+            )
         if has_none:
-            return Q(**{f"{orm_col}__isnull": True})
-        if not non_null:
-            return ConstBool(False)
-        return Q(**{f"{orm_col}__in": non_null})
-
-    if op == "nin":
-        if not isinstance(rhs, (tuple, list, set, frozenset)) or not rhs:
-            return ConstBool(True)
-        has_none = any(item is None for item in rhs)
-        non_null = [
-            item for item in rhs if item is not None and _is_bool_compatible(django_field, item)
-        ]
-        if has_none:
-            not_null = Q(**{f"{orm_col}__isnull": False})
-            return (not_null & ~Q(**{f"{orm_col}__in": non_null})) if non_null else not_null
+            return (~is_null & ~Q(**{f"{orm_col}__in": non_null})) if non_null else ~is_null
         if not non_null:
             return ConstBool(True)
-        base = ~Q(**{orm_col + "__in": non_null})
-        return (base | Q(**{f"{orm_col}__isnull": True})) if is_nullable else base
+        base = ~Q(**{f"{orm_col}__in": non_null})
+        return (base | is_null) if is_nullable else base
 
     if op in _ORDER_OPS:
-        if rhs is None or isinstance(rhs, bool) or isinstance(django_field, BooleanField):
+        if rhs is None or isinstance(rhs, (bool, _Never)):
             return ConstBool(negated)
-        if negated:
-            opp = _OPPOSITE_ORDER_OP[op]
-            base = Q(**{f"{orm_col}__{opp}": rhs})
-            return (base | Q(**{f"{orm_col}__isnull": True})) if is_nullable else base
-        return Q(**{f"{orm_col}__{op}": rhs})
+        if isinstance(django_field, BooleanField):
+            return ConstBool(negated)
+        base = _order_q(django_field, orm_col, _OPPOSITE_ORDER_OP[op] if negated else op, rhs)
+        return (base | is_null) if negated and is_nullable else base
 
     if op == "contains":
-        if rhs is None or not isinstance(django_field, (JSONField, ArrayField)):
+        if rhs is None or rhs is _NEVER or not isinstance(django_field, (JSONField, ArrayField)):
             return ConstBool(negated)
+        base = Q(**{f"{orm_col}__contains": [rhs]})
         if negated:
-            base = ~Q(**{f"{orm_col}__contains": [rhs]})
-            return (base | Q(**{f"{orm_col}__isnull": True})) if is_nullable else base
-        return Q(**{f"{orm_col}__contains": [rhs]})
+            return (~base | is_null) if is_nullable else ~base
+        return base
 
     return ConstBool(False)
 
@@ -898,6 +1090,7 @@ def _compile_pushed(
     now: datetime,
     model: type[Model],
     field_map: Mapping[str, str] | None,
+    undecidable: bool,
     env_extra: Mapping[str, Any],
 ) -> ConstBool | Q:
     if isinstance(node, ConstBool):
@@ -906,7 +1099,13 @@ def _compile_pushed(
         return and_q(
             *(
                 _compile_pushed(
-                    c, ctx=ctx, now=now, model=model, field_map=field_map, env_extra=env_extra
+                    c,
+                    ctx=ctx,
+                    now=now,
+                    model=model,
+                    field_map=field_map,
+                    undecidable=undecidable,
+                    env_extra=env_extra,
                 )
                 for c in node.children
             )
@@ -915,29 +1114,43 @@ def _compile_pushed(
         return or_q(
             *(
                 _compile_pushed(
-                    c, ctx=ctx, now=now, model=model, field_map=field_map, env_extra=env_extra
+                    c,
+                    ctx=ctx,
+                    now=now,
+                    model=model,
+                    field_map=field_map,
+                    undecidable=undecidable,
+                    env_extra=env_extra,
                 )
                 for c in node.children
             )
         )
     assert isinstance(node, PredNode)
-    rhs, ref_missing = _resolve_operand_with_missing_refs(
-        node.value, ctx=ctx, now=now, env_extra=env_extra
-    )
-    if ref_missing and node.op in {"eq", "ne"}:
-        return ConstBool(node.negated)
+    orm_col = node.field
+    django_field: Any | None = None
+    if node.target_ns == "resource":
+        orm_col = field_map.get(node.field, node.field) if field_map else node.field
+        django_field = _find_concrete_field(model, orm_col)
+        if django_field is None:
+            return ConstBool(undecidable)
     try:
+        operand = _resolve_operand(
+            node, ctx=ctx, now=now, env_extra=env_extra, django_field=django_field
+        )
         if node.target_ns == "env":
             lhs = resolve_env_attr(ctx, now, node.field, env_extra=env_extra)
-            matched = _eval_op(node.op, lhs, rhs)
-            return ConstBool(not matched if node.negated else matched)
+            return ConstBool(_decide_leaf(node, lhs, operand))
         if node.target_ns == "subject":
-            lhs = resolve_subject_attr(ctx, node.field)
-            matched = _eval_op(node.op, lhs, rhs)
-            return ConstBool(not matched if node.negated else matched)
-    except _IncomparableError:
-        return ConstBool(False)
-    return _compile_resource_leaf_to_q(node, rhs=rhs, model=model, field_map=field_map)
+            return ConstBool(_decide_leaf(node, resolve_subject_attr(ctx, node.field), operand))
+    except _UndecidableError:
+        return ConstBool(undecidable)
+    return _compile_resource_leaf_to_q(
+        node,
+        operand=operand,
+        orm_col=orm_col,
+        django_field=django_field,
+        undecidable=undecidable,
+    )
 
 
 def compile_condition_to_q(
@@ -947,13 +1160,24 @@ def compile_condition_to_q(
     now: datetime,
     model: type[Model],
     field_map: Mapping[str, str] | None = None,
+    undecidable: bool = False,
 ) -> ConstBool | Q:
-    """Partially evaluate and compile a declarative ABAC condition to ``ConstBool | Q``."""
+    """Partially evaluate and compile a declarative ABAC condition to ``ConstBool | Q``.
+
+    ``undecidable`` is the answer for a predicate that cannot be compared, as in
+    :func:`evaluate_condition`.
+    """
     node = parse_condition(raw_or_node)
     pushed = _push_negations(node)
     env_extra = _load_env_extra(ctx)
     return _compile_pushed(
-        pushed, ctx=ctx, now=now, model=model, field_map=field_map, env_extra=env_extra
+        pushed,
+        ctx=ctx,
+        now=now,
+        model=model,
+        field_map=field_map,
+        undecidable=undecidable,
+        env_extra=env_extra,
     )
 
 
@@ -965,12 +1189,21 @@ def negate_condition_q(
     model: type[Model],
     field_map: Mapping[str, str] | None = None,
 ) -> ConstBool | Q:
-    """Compile the logical negation of a condition with exact De Morgan + NULL parity."""
+    """Compile "this deny condition does not apply" with exact De Morgan + NULL parity.
+
+    A predicate that cannot be compared counts as applying, so its rows are left out.
+    """
     node = parse_condition(raw_or_node)
     pushed = _push_negations(NotNode(node))
     env_extra = _load_env_extra(ctx)
     return _compile_pushed(
-        pushed, ctx=ctx, now=now, model=model, field_map=field_map, env_extra=env_extra
+        pushed,
+        ctx=ctx,
+        now=now,
+        model=model,
+        field_map=field_map,
+        undecidable=False,
+        env_extra=env_extra,
     )
 
 

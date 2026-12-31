@@ -22,9 +22,9 @@ from tenant_plane.authz.rules import (
 )
 from tenant_plane.authz.services.grants import (
     REVOKE_PERMISSION,
-    _granter_covers_scope,
     _lock_memberships,
     _target_resource_for_scope,
+    actor_may_revoke,
     assert_can_grant,
 )
 from tenant_plane.authz.services.sod import (
@@ -136,21 +136,7 @@ def _assert_actor_can_strip(
         ends = getattr(assignment.valid, "upper", None)
         if getattr(assignment.valid, "isempty", False) or (ends is not None and ends <= now):
             continue
-        if not _granter_covers_scope(
-            backend,
-            ctx,
-            REVOKE_PERMISSION,
-            scope_type=assignment.scope_type,
-            unit=assignment.unit,
-            include_descendants=bool(assignment.include_descendants),
-            target_res=_target_resource_for_scope(
-                tenant_id=assignment.tenant_id,
-                scope_type=assignment.scope_type,
-                unit=assignment.unit,
-                resource_type=assignment.resource_type,
-                resource_id=assignment.resource_id,
-            ),
-        ):
+        if not actor_may_revoke(backend, ctx, assignment):
             raise GrantGovernanceError(
                 f"Actor lacks revoke permission {REVOKE_PERMISSION!r} for a role this group holds"
             )

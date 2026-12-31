@@ -2,23 +2,34 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
+from django.db import transaction
 from rest_framework import serializers
+from rest_framework.fields import empty
 
 from tenant_plane.api import (
     AuthorizationError,
+    Context,
     TenantScopedModel,
     authorize,
+    current_context,
+    permissions_for,
     permitted_fields,
 )
 from tenant_plane.authz.services.enforcement import (
     _PROTECTED_FIELDS,
+    _aliases_of,
+    _build_candidate,
+    _check_related_values,
     _clone_with_unit,
+    _concrete_fields,
     _extract_normalized_unit,
     _has_org_unit_fk,
     _protected_fields_for_model,
+    _settle_submitted_fields,
 )
 from tenant_plane.contrib.drf.permissions import active_context, required_permission
 
@@ -47,16 +58,21 @@ def _serializer_field_aliases(serializer: Any) -> dict[str, frozenset[str]]:
 class TenantPlaneSerializerMixin:
     """Enforces field-level permissions and candidate/unit authorization on DRF ModelSerializers.
 
-    - **Write-side field protection** (``validate``): strips unpermitted fields from incoming
-      payloads via ``pick_permitted_fields`` (or raises ``ValidationError`` when
-      ``strict_field_permissions = True``), while always stripping ``tenant``/``tenant_id`` and
-      validating that any ``unit`` belongs to the active tenant.
-    - **Create authorization** (``create``): injects ``tenant`` on ``TenantScopedModel``,
-      re-checks field permissions after ``perform_create`` kwargs are merged, builds an unsaved
-      candidate instance, and runs ``authorize()`` before inserting.
+    - **What counts as client input**: a value whose field is present in the request. Values from
+      ``save(**kwargs)``, ``HiddenField``, or a ``default=`` for an omitted field come from the
+      server and are not subject to field permissions (an omitted field's default is still not
+      written over a value the member may not change).
+    - **Field protection** (``validate``, repeated in ``create``/``update``): strips unpermitted
+      fields (or raises ``ValidationError`` when ``strict_field_permissions = True``), always
+      strips ``tenant``/``tenant_id``, and refuses related rows of another tenant.
+    - **Create authorization** (``create``): evaluates the rules on the row as it would be saved,
+      including ``save()`` kwargs, and runs ``authorize()`` on it before inserting.
     - **Update & unit-reassignment authorization** (``update``): verifies ``authorize()`` on
       the existing instance AND on the destination unit (plus destination field intersection)
       whenever ``unit`` changes (including transitions to ``None``).
+    - **Saving without a request**: uses ``current_context()`` and ``write_permission``, and is
+      refused if either is missing. In a view, always pass ``context`` (or use
+      ``self.get_serializer()``).
     - **Read-side field redaction** (``to_representation``): removes fields not permitted by
       ``permitted_fields()`` without emitting ``DecisionLog`` audit noise, failing closed if a
       request has no active context.
@@ -88,280 +104,267 @@ class TenantPlaneSerializerMixin:
                 return str(code)
         return None
 
+    @classmethod
+    def many_init(cls, *args: Any, **kwargs: Any) -> Any:
+        """Tell the child which values ``ListSerializer.save(**kwargs)`` supplied."""
+        list_serializer: Any = super().many_init(*args, **kwargs)  # type: ignore[misc]
+        list_save = list_serializer.save
+
+        def save(**save_kwargs: Any) -> Any:
+            with list_serializer.child._tp_saving(save_kwargs):
+                return list_save(**save_kwargs)
+
+        list_serializer.save = save
+        return list_serializer
+
+    @contextmanager
+    def _tp_saving(self, save_kwargs: Mapping[str, Any]) -> Iterator[None]:
+        previous: frozenset[str] = getattr(self, "_tp_server_fields", frozenset())
+        self._tp_server_fields = frozenset(save_kwargs)
+        self._tp_create_checked = False
+        request = (getattr(self, "context", {}) or {}).get("request")
+        creating = getattr(self, "instance", None) is None
+        try:
+            with transaction.atomic():
+                yield
+                # TenantPlanePermission let this request through on the promise of a check here.
+                deferred = getattr(request, "_tp_create_deferred", False)
+                if creating and deferred and not self._tp_create_checked:
+                    raise AuthorizationError(
+                        f"{type(self).__name__} saved a new row without authorizing it; "
+                        "an overridden create() must call super().create()"
+                    )
+        finally:
+            self._tp_server_fields = previous
+
+    def _tp_authority(self) -> tuple[Context, str]:
+        """Return the context and write permission, refusing when either is unknown."""
+        context_dict: dict[str, Any] = getattr(self, "context", {}) or {}
+        request = context_dict.get("request")
+        if request is None:
+            ctx = current_context()
+            code = self.write_permission
+        else:
+            ctx = active_context(request)
+            code = self._resolve_write_permission(context_dict.get("view"), request)
+        if ctx is None or ctx.membership is None or code is None:
+            raise AuthorizationError("Active context and declared permission are required")
+        return ctx, code
+
+    def _tp_model(self) -> Any:
+        return getattr(getattr(self, "Meta", None), "model", None)
+
+    def to_internal_value(self, data: Any) -> Any:
+        """Record which fields the request really contains, before defaults are filled in."""
+        value = super().to_internal_value(data)  # type: ignore[misc]
+        provided: set[str] = set()
+        hidden: set[str] = set()
+        omitted: set[str] = set()
+        for field in self._writable_fields:  # type: ignore[attr-defined]
+            if not field.source_attrs:
+                continue
+            key = field.source_attrs[0]
+            if isinstance(field, serializers.HiddenField):
+                hidden.add(key)
+            elif field.get_value(data) is empty:
+                omitted.add(key)
+            else:
+                provided.add(key)
+        # One child validates every item of a list. A key sent for any item counts as client input
+        # for all of them, so an item can never borrow another item's trust.
+        in_list = isinstance(getattr(self, "parent", None), serializers.ListSerializer)
+        if in_list:
+            provided |= getattr(self, "_tp_provided", frozenset())
+        else:
+            self._tp_client_fields: frozenset[str] | None = None
+        self._tp_provided = frozenset(provided)
+        self._tp_hidden = frozenset(hidden - provided)
+        self._tp_omitted = frozenset(omitted - provided)
+        return value
+
+    def _tp_split(self, validated_data: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Split ``validated_data`` into what the client sent and what the server set."""
+        server_keys: frozenset[str] = getattr(self, "_tp_server_fields", frozenset())
+        defaults: frozenset[str] = getattr(self, "_tp_hidden", frozenset()) | getattr(
+            self, "_tp_omitted", frozenset()
+        )
+        # Keys added by a subclass after our validate() ran are the server's.
+        seen: frozenset[str] | None = getattr(self, "_tp_client_fields", None)
+        client: dict[str, Any] = {}
+        server: dict[str, Any] = {}
+        for key, value in validated_data.items():
+            from_server = (
+                key in server_keys or key in defaults or (seen is not None and key not in seen)
+            )
+            (server if from_server else client)[key] = value
+        model = self._tp_model()
+        if model is not None:
+            fields = _concrete_fields(model)
+            taken = {alias for key in server_keys for alias in _aliases_of(fields, key)}
+            client = {k: v for k, v in client.items() if k not in taken}
+        return client, server
+
+    def _tp_allowed(
+        self, ctx: Context, code: str, resource: Any, keys: Iterable[str]
+    ) -> frozenset[str] | None:
+        return permitted_fields(
+            ctx,
+            code,
+            resource,
+            all_fields=tuple(keys),
+            field_aliases=_serializer_field_aliases(self),
+        )
+
+    def _tp_reject_if_strict(self, dropped: Iterable[str]) -> None:
+        names = sorted(dropped)
+        if self.strict_field_permissions and names:
+            raise serializers.ValidationError(
+                {k: "You do not have permission to modify this field." for k in names}
+            )
+
+    def _tp_settle_create(
+        self,
+        ctx: Context,
+        code: str,
+        model: Any,
+        client: dict[str, Any],
+        server: dict[str, Any],
+        *,
+        final: bool,
+    ) -> dict[str, Any]:
+        """Return the client fields that may be written to the new row.
+
+        With ``final=False`` (validation, before ``save()`` kwargs are known) a refused row keeps
+        its fields, because the missing kwargs may be what makes it acceptable.
+        """
+        perms = permissions_for(ctx)
+        if not final and not perms.can(code, _build_candidate(model, server, client)):
+            return client
+        kept = _settle_submitted_fields(
+            client,
+            build=lambda values: _build_candidate(model, server, values),
+            allowed_for=lambda row, values: self._tp_allowed(ctx, code, row, values),
+            row_allowed=lambda row: perms.can(code, row),
+        )
+        self._tp_reject_if_strict(set(client) - set(kept))
+        return kept
+
+    def _tp_filter_update(
+        self,
+        ctx: Context,
+        code: str,
+        resource: Any,
+        client: dict[str, Any],
+        server: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Drop fields that may not be changed on ``resource``."""
+        omitted: frozenset[str] = getattr(self, "_tp_omitted", frozenset())
+        save_kwargs: frozenset[str] = getattr(self, "_tp_server_fields", frozenset())
+        fallback = {k for k in server if k in omitted and k not in save_kwargs}
+        allowed = self._tp_allowed(ctx, code, resource, [*client, *fallback])
+        if allowed is None:
+            return client, server
+        self._tp_reject_if_strict(set(client) - allowed)
+        return (
+            {k: v for k, v in client.items() if k in allowed},
+            {k: v for k, v in server.items() if k not in fallback or k in allowed},
+        )
+
     def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
         validated: dict[str, Any] = super().validate(attrs)  # type: ignore[misc]
         context_dict: dict[str, Any] = getattr(self, "context", {}) or {}
-        request = context_dict.get("request")
-        view = context_dict.get("view")
-        if request is None:
-            return validated
+        if context_dict.get("request") is None:
+            return validated  # create() and update() decide
 
-        ctx = active_context(request)
-        code = self._resolve_write_permission(view, request)
-        if ctx is None or code is None:
-            raise AuthorizationError("Active context and declared permission are required")
-
+        ctx, code = self._tp_authority()
         instance = getattr(self, "instance", None)
-        meta = getattr(self, "Meta", None)
-        model = getattr(meta, "model", None)
-        protected = _protected_fields_for_model(model) if model is not None else _PROTECTED_FIELDS
-        for key in protected:
-            validated.pop(key, None)
-
-        has_unit_field = model is not None and _has_org_unit_fk(model)
-        unit_preserved: tuple[bool, Any] = (False, None)
-        if has_unit_field:
-            unit_preserved = _extract_normalized_unit(ctx.tenant.pk, validated)
-
-        target: Any = instance
-        if target is None and model is not None:
-            seed_kwargs: dict[str, Any] = {}
-            field_names = {f.name for f in model._meta.concrete_fields}
-            if "tenant" in field_names:
-                seed_kwargs["tenant"] = ctx.tenant
-            if has_unit_field and unit_preserved[0] and unit_preserved[1] is not None:
-                seed_kwargs["unit"] = unit_preserved[1]
-            target = model(**seed_kwargs)
-
-        # Defer create field checks to create() if unit was not supplied yet (e.g. perform_create)
-        if instance is None and has_unit_field and not unit_preserved[0]:
-            self._tp_client_fields: frozenset[str] = frozenset(validated.keys())
-            return validated
-
-        aliases = _serializer_field_aliases(self)
-        allowed = permitted_fields(
-            ctx,
-            code,
-            target,
-            all_fields=tuple(validated.keys()),
-            field_aliases=aliases,
+        model = self._tp_model()
+        in_list = isinstance(getattr(self, "parent", None), serializers.ListSerializer)
+        seen: frozenset[str] = (
+            (getattr(self, "_tp_client_fields", None) or frozenset()) if in_list else frozenset()
         )
-        if self.strict_field_permissions:
-            if allowed is not None:
-                # On create, allow the scoping container `unit` even when allowlists list content fields.
-                disallowed = [
-                    k
-                    for k in validated
-                    if k not in allowed
-                    and not (instance is None and has_unit_field and k == "unit")
-                ]
-                if disallowed:
-                    raise serializers.ValidationError(
-                        {k: "You do not have permission to modify this field." for k in disallowed}
-                    )
-            self._tp_client_fields = frozenset(validated.keys())
-            return validated
-
-        filtered = (
-            dict(validated)
-            if allowed is None
-            else ({k: v for k, v in validated.items() if k in allowed} if allowed else {})
+        self._tp_client_fields = None
+        client, server = self._tp_split(validated)
+        protected = (
+            _protected_fields_for_model(model, creating=instance is None)
+            if model is not None
+            else _PROTECTED_FIELDS
         )
-        # Preserve the scoping container `unit` across validate() on create so create() can build
-        # and authorize the candidate in that unit even when field rules list only content fields.
-        if instance is None and has_unit_field and unit_preserved[0] and "unit" not in filtered:
-            filtered["unit"] = unit_preserved[1]
-        self._tp_client_fields = frozenset(filtered.keys())
-        return filtered
+        client = {k: v for k, v in client.items() if k not in protected}
+        if model is not None:
+            _check_related_values(ctx.tenant.pk, model, client)
+            has_unit_field = _has_org_unit_fk(model)
+            has_unit, unit = (
+                _extract_normalized_unit(ctx.tenant.pk, client) if has_unit_field else (False, None)
+            )
+            if instance is not None:
+                client, server = self._tp_filter_update(ctx, code, instance, client, server)
+            elif has_unit or "unit" in server or not has_unit_field:
+                known = dict(server)
+                if has_unit:
+                    # The unit is the container the create is authorized in, not a content field.
+                    del client["unit"]
+                    known["unit"] = unit
+                if issubclass(model, TenantScopedModel):
+                    known["tenant"] = ctx.tenant
+                client = self._tp_settle_create(ctx, code, model, client, known, final=False)
+                if has_unit:
+                    client["unit"] = unit
+        self._tp_client_fields = seen | frozenset(client)
+        return {**server, **client}
 
     def save(self, **kwargs: Any) -> Any:
-        prev: frozenset[str] = getattr(self, "_tp_server_fields", frozenset())
-        self._tp_server_fields = frozenset(kwargs.keys())
-        try:
+        with self._tp_saving(kwargs):
             return super().save(**kwargs)  # type: ignore[misc]
-        finally:
-            self._tp_server_fields = prev
 
     def create(self, validated_data: dict[str, Any]) -> Any:
-        context_dict: dict[str, Any] = getattr(self, "context", {}) or {}
-        request = context_dict.get("request")
-        view = context_dict.get("view")
-        if request is not None:
-            ctx = active_context(request)
-            code = self._resolve_write_permission(view, request)
-            if ctx is None or code is None:
-                raise AuthorizationError("Active context and declared permission are required")
+        ctx, code = self._tp_authority()
+        model = self._tp_model()
+        if model is None:
+            authorize(ctx, code, None)
+            self._tp_create_checked = True
+            return super().create(validated_data)  # type: ignore[misc]
 
-            meta = getattr(self, "Meta", None)
-            model = getattr(meta, "model", None)
-            protected = (
-                _protected_fields_for_model(model) if model is not None else _PROTECTED_FIELDS
-            )
-            client_keys: frozenset[str] | None = getattr(self, "_tp_client_fields", None)
-            server_keys: frozenset[str] = getattr(self, "_tp_server_fields", frozenset())
-            if client_keys is None:
-                for key in protected:
-                    if key not in server_keys:
-                        validated_data.pop(key, None)
-                client_data = {k: v for k, v in validated_data.items() if k not in server_keys}
-                server_data: dict[str, Any] = {
-                    k: v for k, v in validated_data.items() if k in server_keys
-                }
-            else:
-                client_data = {
-                    k: v
-                    for k, v in validated_data.items()
-                    if k in client_keys and k not in server_keys and k not in protected
-                }
-                server_data = {
-                    k: v
-                    for k, v in validated_data.items()
-                    if k in server_keys or k not in client_keys
-                }
-
-            if model is not None:
-                has_unit_field = _has_org_unit_fk(model)
-                has_unit, resolved_unit = (
-                    _extract_normalized_unit(ctx.tenant.pk, validated_data)
-                    if has_unit_field
-                    else (False, None)
-                )
-                if has_unit_field and has_unit:
-                    client_data.pop("unit_id", None)
-                    server_data.pop("unit_id", None)
-                    if "unit" in client_data:
-                        client_data["unit"] = resolved_unit
-                    elif "unit" in server_data:
-                        server_data["unit"] = resolved_unit
-                if issubclass(model, TenantScopedModel):
-                    validated_data["tenant"] = ctx.tenant
-                m2m_names = {f.name for f in model._meta.many_to_many}
-                candidate_kwargs = {k: v for k, v in validated_data.items() if k not in m2m_names}
-                candidate = model(**candidate_kwargs)
-                aliases = _serializer_field_aliases(self)
-                allowed = permitted_fields(
-                    ctx,
-                    code,
-                    candidate,
-                    all_fields=tuple(client_data.keys()),
-                    field_aliases=aliases,
-                )
-                # Ensure field permissions hold on client-supplied fields in the final candidate.
-                if self.strict_field_permissions:
-                    if allowed is not None:
-                        disallowed = [
-                            k
-                            for k in client_data
-                            if k not in allowed and not (has_unit_field and k == "unit")
-                        ]
-                        if disallowed:
-                            raise serializers.ValidationError(
-                                {
-                                    k: "You do not have permission to modify this field."
-                                    for k in disallowed
-                                }
-                            )
-                else:
-                    filtered_client = (
-                        dict(client_data)
-                        if allowed is None
-                        else (
-                            {k: v for k, v in client_data.items() if k in allowed}
-                            if allowed
-                            else {}
-                        )
-                    )
-                    if (
-                        has_unit_field
-                        and has_unit
-                        and "unit" not in filtered_client
-                        and "unit" not in server_data
-                    ):
-                        filtered_client["unit"] = resolved_unit
-                    merged = dict(server_data)
-                    merged.update(filtered_client)
-                    if issubclass(model, TenantScopedModel):
-                        merged["tenant"] = ctx.tenant
-                    validated_data = merged
-                    candidate_kwargs = {
-                        k: v for k, v in validated_data.items() if k not in m2m_names
-                    }
-                    candidate = model(**candidate_kwargs)
-                authorize(ctx, code, candidate)
-            else:
-                authorize(ctx, code, None)
-        return super().create(validated_data)  # type: ignore[misc]
+        client, server = self._tp_split(validated_data)
+        protected = _protected_fields_for_model(model, creating=True)
+        client = {k: v for k, v in client.items() if k not in protected}
+        _check_related_values(ctx.tenant.pk, model, client)
+        if _has_org_unit_fk(model):
+            _extract_normalized_unit(ctx.tenant.pk, server)
+            has_unit, unit = _extract_normalized_unit(ctx.tenant.pk, client)
+            if has_unit:
+                # The unit is the container the create is authorized in, not a content field.
+                del client["unit"]
+                server["unit"] = unit
+        if issubclass(model, TenantScopedModel):
+            server["tenant"] = ctx.tenant
+        client = self._tp_settle_create(ctx, code, model, client, server, final=True)
+        authorize(ctx, code, _build_candidate(model, server, client))
+        self._tp_create_checked = True
+        return super().create({**server, **client})  # type: ignore[misc]
 
     def update(self, instance: Any, validated_data: dict[str, Any]) -> Any:
-        context_dict: dict[str, Any] = getattr(self, "context", {}) or {}
-        request = context_dict.get("request")
-        view = context_dict.get("view")
-        if request is not None:
-            ctx = active_context(request)
-            code = self._resolve_write_permission(view, request)
-            if ctx is None or code is None:
-                raise AuthorizationError("Active context and declared permission are required")
+        ctx, code = self._tp_authority()
+        model = self._tp_model() or type(instance)
+        client, server = self._tp_split(validated_data)
+        protected = _protected_fields_for_model(model)
+        client = {k: v for k, v in client.items() if k not in protected}
+        _check_related_values(ctx.tenant.pk, model, client)
 
-            meta = getattr(self, "Meta", None)
-            model = getattr(meta, "model", None) or type(instance)
-            protected = _protected_fields_for_model(model)
-            client_keys: frozenset[str] | None = getattr(self, "_tp_client_fields", None)
-            server_keys: frozenset[str] = getattr(self, "_tp_server_fields", frozenset())
-            for key in protected:
-                if key not in server_keys and (client_keys is None or key in client_keys):
-                    validated_data.pop(key, None)
-
-            authorize(ctx, code, instance)
-            has_unit_field = _has_org_unit_fk(model)
-            has_unit, new_unit = (
-                _extract_normalized_unit(ctx.tenant.pk, validated_data)
-                if has_unit_field
-                else (False, None)
-            )
-            if has_unit:
-                new_unit_id = new_unit.pk if new_unit is not None else None
-                if new_unit_id != getattr(instance, "unit_id", None):
-                    moved = _clone_with_unit(instance, new_unit)
-                    authorize(ctx, code, moved)
-                    if client_keys is None:
-                        client_data = {
-                            k: v for k, v in validated_data.items() if k not in server_keys
-                        }
-                        server_data: dict[str, Any] = {
-                            k: v for k, v in validated_data.items() if k in server_keys
-                        }
-                    else:
-                        client_data = {
-                            k: v
-                            for k, v in validated_data.items()
-                            if k in client_keys and k not in server_keys
-                        }
-                        server_data = {
-                            k: v
-                            for k, v in validated_data.items()
-                            if k in server_keys or k not in client_keys
-                        }
-                    aliases = _serializer_field_aliases(self)
-                    allowed = permitted_fields(
-                        ctx,
-                        code,
-                        moved,
-                        all_fields=tuple(client_data.keys()),
-                        field_aliases=aliases,
-                    )
-                    if not self.strict_field_permissions:
-                        filtered_client = (
-                            dict(client_data)
-                            if allowed is None
-                            else (
-                                {k: v for k, v in client_data.items() if k in allowed}
-                                if allowed
-                                else {}
-                            )
-                        )
-                        merged = dict(server_data)
-                        merged.update(filtered_client)
-                        validated_data = merged
-                    elif allowed is not None:
-                        disallowed = [k for k in client_data if k not in allowed]
-                        if disallowed:
-                            raise serializers.ValidationError(
-                                {
-                                    k: "You do not have permission to modify this field."
-                                    for k in disallowed
-                                }
-                            )
-        return super().update(instance, validated_data)  # type: ignore[misc]
+        authorize(ctx, code, instance)
+        if _has_org_unit_fk(model):
+            _extract_normalized_unit(ctx.tenant.pk, server)
+            _extract_normalized_unit(ctx.tenant.pk, client)
+        client, server = self._tp_filter_update(ctx, code, instance, client, server)
+        merged = {**server, **client}
+        if _has_org_unit_fk(model) and "unit" in merged:
+            unit = merged["unit"]
+            if (unit.pk if unit is not None else None) != getattr(instance, "unit_id", None):
+                moved = _clone_with_unit(instance, unit)
+                authorize(ctx, code, moved)
+                client, server = self._tp_filter_update(ctx, code, moved, client, server)
+                merged = {**server, **client}
+        return super().update(instance, merged)  # type: ignore[misc]
 
     def to_representation(self, instance: Any) -> dict[str, Any]:
         rep: dict[str, Any] = super().to_representation(instance)  # type: ignore[misc]

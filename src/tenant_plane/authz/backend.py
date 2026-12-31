@@ -132,7 +132,12 @@ def _compile_role_rules_to_q(
     for r in role_rules:
         if r.effect == "deny" and r.fields is not None:
             compiled_deny = compile_condition_to_q(
-                r.condition, ctx=ctx, now=now, model=model, field_map=field_map
+                r.condition,
+                ctx=ctx,
+                now=now,
+                model=model,
+                field_map=field_map,
+                undecidable=True,
             )
             expanded_deny = _expand_fields(r.fields, model_aliases)
             if isinstance(compiled_deny, ConstBool) and compiled_deny.value:
@@ -472,6 +477,7 @@ class DefaultPolicyBackend:
             resource=None,
             now=now,
             ignore_unresolved_resource=True,
+            undecidable=False,
         ):
             return False
 
@@ -499,6 +505,7 @@ class DefaultPolicyBackend:
                 resource=None,
                 now=now,
                 ignore_unresolved_resource=True,
+                undecidable=False,
             ):
                 continue
             role_rules = [r for r in grant.policy_rules if r.permission == permission]
@@ -514,6 +521,7 @@ class DefaultPolicyBackend:
                     resource=None,
                     now=now,
                     ignore_unresolved_resource=False,
+                    undecidable=True,
                 )
                 for r in role_rules
             ):
@@ -527,6 +535,7 @@ class DefaultPolicyBackend:
                     resource=None,
                     now=now,
                     ignore_unresolved_resource=True,
+                    undecidable=False,
                 )
                 for r in role_rules
             ):
@@ -571,7 +580,7 @@ class DefaultPolicyBackend:
         model = queryset.model
         has_unit_field = any(f.name == "unit" for f in model._meta.fields)
         model_resource_type = str(getattr(model, "resource_type", None) or model._meta.model_name)
-        res_spec = registry.get_resource(model_resource_type) or resolve_resource_spec(permission)
+        res_spec = resolve_resource_spec(permission, ResourceRef(type=model_resource_type))
         field_map = res_spec.field_map() if res_spec is not None else None
 
         perm_cond = registry.get_condition(permission)

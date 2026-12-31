@@ -94,6 +94,14 @@ def _uses_tenant_serializer_mixin(view: Any) -> bool:
     return False
 
 
+def _saves_through_serializer(view: Any) -> bool:
+    """Return True if DRF's own create code runs, which always saves through the serializer."""
+    return (
+        type(view).create is CreateModelMixin.create
+        and type(view).perform_create is CreateModelMixin.perform_create
+    )
+
+
 def _unit_resource_from_request(
     request: Request,
     view: APIView,
@@ -135,7 +143,7 @@ def _is_create_action(request: Request, view: APIView) -> bool:
         return False
     action = getattr(view, "action", None)
     if action is not None:
-        return bool(action == "create")
+        return bool(action == "create") and isinstance(view, CreateModelMixin)
     return isinstance(view, CreateModelMixin)
 
 
@@ -151,6 +159,11 @@ class TenantPlanePermission(BasePermission):
       skipping them bypasses object-level authorization.
     - List-style safe requests on views with :class:`TenantPlaneFilterBackend`: allowed here; the
       filter backend narrows rows with ``scope_queryset``.
+    - Creates on views whose serializer uses :class:`TenantPlaneSerializerMixin`: the member only
+      needs the permission somewhere, and the serializer authorizes the new row. This is automatic
+      while the view keeps DRF's ``create`` and ``perform_create``. A view that overrides either
+      sets ``defer_create_check_to_serializer = True`` to promise that it still saves through that
+      serializer; without it the check below applies.
     - Other requests (creates, or plain ``APIView`` views without generic object/filter hooks):
       ``check`` against ``view.get_permission_resource()`` if the view defines it, otherwise a
       tenant-level check (so unit-scoped grants do not authorise creates or unguarded views).
@@ -171,8 +184,13 @@ class TenantPlanePermission(BasePermission):
             return check(ctx, code, resource).allowed
         if request.method == "POST" and (
             getattr(view, "defer_create_check_to_serializer", False)
-            or (_is_create_action(request, view) and _uses_tenant_serializer_mixin(view))
+            or (
+                _is_create_action(request, view)
+                and _uses_tenant_serializer_mixin(view)
+                and _saves_through_serializer(view)
+            )
         ):
+            request._tp_create_deferred = True
             return has_any_grant(ctx, code)
         unit_field = getattr(view, "permission_unit_field", None)
         if isinstance(unit_field, str) and unit_field:

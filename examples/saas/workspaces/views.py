@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+from django.core.exceptions import ValidationError
 from django.http import (
     HttpRequest,
     HttpResponse,
@@ -99,6 +100,8 @@ def document_list_or_create(request: HttpRequest) -> HttpResponse:
         doc = doc_services.create_document(ctx, unit=unit, data=payload)
     except AuthorizationError:
         return HttpResponseForbidden()
+    except ValidationError as exc:
+        return JsonResponse({"errors": exc.message_dict}, status=400)
     return JsonResponse(doc_services.serialize_document(ctx, doc), status=201)
 
 
@@ -121,3 +124,5 @@ def document_detail_or_update(request: HttpRequest, document_id: int) -> HttpRes
         return HttpResponse(status=204)
     except AuthorizationError:
         return HttpResponseForbidden()
+    except ValidationError as exc:
+        return JsonResponse({"errors": exc.message_dict}, status=400)

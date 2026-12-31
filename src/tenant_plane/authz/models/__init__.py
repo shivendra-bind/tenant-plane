@@ -103,14 +103,32 @@ class Role(models.Model):
             ),
         ]
 
+    def _validate_policy_rules(self) -> None:
+        """Canonicalize ``policy_rules`` and reject codes that name no permission.
+
+        A mistyped code would otherwise leave the intended permission without any restriction.
+        """
+        from tenant_plane.authz.conditions import ConditionError
+        from tenant_plane.authz.policy import validate_policy_rules_json
+        from tenant_plane.authz.registry import registry
+
+        self.policy_rules = validate_policy_rules_json(self.policy_rules)
+        codes = {rule["permission"] for rule in self.policy_rules}
+        unknown = {code for code in codes if not registry.has_permission(code)}
+        if unknown:
+            unknown -= set(
+                Permission.objects.filter(code__in=unknown).values_list("code", flat=True)
+            )
+        if unknown:
+            raise ConditionError(f"policy_rules name unknown permission(s): {sorted(unknown)}")
+
     def clean(self) -> None:
         super().clean()
         if self.policy_rules:
             from tenant_plane.authz.conditions import ConditionError
-            from tenant_plane.authz.policy import validate_policy_rules_json
 
             try:
-                self.policy_rules = validate_policy_rules_json(self.policy_rules)
+                self._validate_policy_rules()
             except ConditionError as exc:
                 raise ValidationError({"policy_rules": str(exc)}) from exc
 
@@ -118,9 +136,7 @@ class Role(models.Model):
         if self.policy_rules is None:
             self.policy_rules = []
         if self.policy_rules:
-            from tenant_plane.authz.policy import validate_policy_rules_json
-
-            self.policy_rules = validate_policy_rules_json(self.policy_rules)
+            self._validate_policy_rules()
         super().save(*args, **kwargs)
 
     def __str__(self) -> str:

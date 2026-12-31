@@ -23,6 +23,7 @@ from tenant_plane.authz.evaluator import (
     check_namespace_enabled,
     check_predicate,
     check_tenant,
+    evaluate_grant_fields,
     is_within_range,
     resolve_resource_spec,
 )
@@ -154,8 +155,14 @@ def evaluate_grant_coverage(
     target_conditions: Mapping[str, Any] | None = None,
     target_allowed_fields: Collection[str] | None = None,
     target_role_rules: tuple[Any, ...] = (),
+    conferring: bool = False,
 ) -> tuple[bool, list[CachedGrant]]:
-    """Verify actor context/namespace/conditions/predicates and return covering grants."""
+    """Verify actor context/namespace/conditions/predicates and return covering grants.
+
+    ``conferring=True`` asks whether the actor may pass ``permission`` on rather than use it now.
+    A scope has no resource attributes, so the ``resource.*`` part of the permission's registered
+    condition is left to apply to the recipient on each later check.
+    """
     if check_tenant(ctx, target_res) is not None:
         return (False, [])
     now = backend.clock()
@@ -165,7 +172,17 @@ def evaluate_grant_coverage(
         return (False, [])
     res_spec = resolve_resource_spec(permission, target_res)
     field_map = res_spec.field_map() if res_spec is not None else None
-    if check_global_condition(ctx, permission, target_res, now, field_map=field_map) is not None:
+    if (
+        check_global_condition(
+            ctx,
+            permission,
+            target_res,
+            now,
+            field_map=field_map,
+            ignore_unresolved_resource=conferring,
+        )
+        is not None
+    ):
         return (False, [])
     if check_predicate(ctx, permission, target_res) is not None:
         return (False, [])
@@ -239,6 +256,83 @@ def _granter_covers_scope(
     return ok
 
 
+def actor_may_revoke(
+    backend: DefaultPolicyBackend, ctx: Context, assignment: RoleAssignment
+) -> bool:
+    """Return True if the actor's revoke permission applies now to ``assignment``'s scope.
+
+    Revoking passes nothing on, so a conditional or rule-restricted grant counts whenever its
+    conditions hold for the actor; it does not have to be unrestricted.
+    """
+    target_res = _target_resource_for_scope(
+        tenant_id=assignment.tenant_id,
+        scope_type=assignment.scope_type,
+        unit=assignment.unit,
+        resource_type=assignment.resource_type,
+        resource_id=assignment.resource_id,
+    )
+    now = backend.clock()
+    if (
+        check_tenant(ctx, target_res) is not None
+        or check_membership(ctx, now) is not None
+        or check_namespace_enabled(ctx, REVOKE_PERMISSION, target_res) is not None
+    ):
+        return False
+    spec = resolve_resource_spec(REVOKE_PERMISSION, target_res)
+    field_map = spec.field_map() if spec is not None else None
+    if (
+        check_global_condition(ctx, REVOKE_PERMISSION, target_res, now, field_map=field_map)
+        is not None
+        or check_predicate(ctx, REVOKE_PERMISSION, target_res) is not None
+    ):
+        return False
+    return any(
+        grant.revoked_at is None
+        and REVOKE_PERMISSION in grant.permissions
+        and is_within_range(
+            now,
+            grant.valid_lower,
+            grant.valid_upper,
+            lower_inc=grant.valid_lower_inc,
+            upper_inc=grant.valid_upper_inc,
+        )
+        and _grant_covers(
+            grant,
+            scope_type=assignment.scope_type,
+            unit=assignment.unit,
+            include_descendants=bool(assignment.include_descendants),
+            target_res=target_res,
+        )
+        and evaluate_grant_fields(
+            grant,
+            permission=REVOKE_PERMISSION,
+            ctx=ctx,
+            resource=target_res,
+            now=now,
+            field_map=field_map,
+        )[0]
+        for grant in get_membership_grants(
+            ctx.tenant, ctx.membership, cache_backend=backend.cache_backend
+        )
+    )
+
+
+def role_rule_problem(role: Role, permission_codes: Collection[str]) -> str | None:
+    """Describe why ``role.policy_rules`` cannot be enforced as written, or return ``None``.
+
+    A rule for a permission the role lacks restricts nothing, which usually means the code was
+    mistyped and the intended permission is unrestricted.
+    """
+    try:
+        rules = _cached_rules_for_role(role)
+    except ConditionError as exc:
+        return f"Role {role.name!r} has invalid policy rules: {exc}"
+    extra = sorted({r.permission for r in rules} - set(permission_codes))
+    if extra:
+        return f"Role {role.name!r} has policy rules for permissions it does not hold: {extra}"
+    return None
+
+
 def _grant_covers(
     grant: Any,
     *,
@@ -268,6 +362,7 @@ def authority_upper_bound(
     ctx: Context,
     permissions: list[str],
     *,
+    authorizing_permission: str,
     scope_type: str,
     unit: OrgUnit | None,
     include_descendants: bool,
@@ -277,7 +372,11 @@ def authority_upper_bound(
     target_role_rules: tuple[Any, ...] = (),
     granter_max_delegable: Mapping[Any, frozenset[str]] | None = None,
 ) -> datetime | None:
-    """Latest instant at which the actor still holds every permission for the target scope.
+    """Latest instant at which the actor may still confer every permission for the target scope.
+
+    ``authorizing_permission`` is the one that lets the actor grant or invite at all. The actor
+    only has to hold it; every one of ``permissions`` must also be the actor's to delegate, even
+    when it is itself an assign or invite permission.
 
     For each permission, the best (latest-ending) currently-valid covering grant counts; the
     result is the earliest of those, further capped by the actor's membership (and sponsor)
@@ -289,11 +388,10 @@ def authority_upper_bound(
     target_fields_set = (
         frozenset(target_allowed_fields) if target_allowed_fields is not None else None
     )
-    meta_perms = {ASSIGN_PERMISSION, "tenant_plane.delegation.invite"}
     resolved_max_delegable: Mapping[Any, frozenset[str]]
     if granter_max_delegable is not None:
         resolved_max_delegable = granter_max_delegable
-    elif any(p not in meta_perms for p in permissions):
+    elif permissions:
         role_ids = {g.role_id for g in grants if g.revoked_at is None}
         loaded: dict[Any, frozenset[str]] = {}
         if role_ids:
@@ -308,10 +406,10 @@ def authority_upper_bound(
         resolved_max_delegable = {}
 
     bounds: list[datetime] = []
-    for permission in permissions:
-        is_meta_perm = permission in meta_perms
+    needed = [(authorizing_permission, True), *((code, False) for code in permissions)]
+    for permission, is_authorizing in needed:
         target_sig = (
-            () if is_meta_perm else _canonical_role_rules_for_perm(target_role_rules, permission)
+            () if is_authorizing else _canonical_role_rules_for_perm(target_role_rules, permission)
         )
         uppers: list[datetime | None] = [
             g.valid_upper
@@ -334,7 +432,7 @@ def authority_upper_bound(
             )
             and (
                 (
-                    is_meta_perm
+                    is_authorizing
                     and _grant_dominates_restrictions(
                         g,
                         permission,
@@ -344,7 +442,7 @@ def authority_upper_bound(
                     )
                 )
                 or (
-                    not is_meta_perm
+                    not is_authorizing
                     and permission in resolved_max_delegable.get(g.role_id, frozenset())
                     and _grant_dominates_restrictions(
                         g,
@@ -438,8 +536,16 @@ def assert_can_grant(
     # 3. Granter must hold every permission in the role covering the target scope (without
     # escalating past their own conditions, allowed_fields, or role policy_rules), and each
     # permission must be within the max_delegable set of a covering granter role.
+    problem = role_rule_problem(role, {p.code for p in role_perms})
+    if problem is not None:
+        raise GrantGovernanceError(problem)
     target_role_rules = _cached_rules_for_role(role)
-    canon_cond = canonicalize_condition(target_conditions) if target_conditions else {}
+    try:
+        canon_cond = canonicalize_condition(target_conditions) if target_conditions else {}
+    except ConditionError as exc:
+        raise GrantGovernanceError(
+            f"The assignment of role {role.name!r} has invalid conditions: {exc}"
+        ) from exc
     target_fields_set = (
         frozenset(target_allowed_fields) if target_allowed_fields is not None else None
     )
@@ -490,6 +596,7 @@ def assert_can_grant(
             target_conditions=canon_cond,
             target_allowed_fields=target_fields_set,
             target_role_rules=target_role_rules,
+            conferring=True,
         )
         if not ok:
             raise GrantGovernanceError(
@@ -506,7 +613,8 @@ def assert_can_grant(
     return authority_upper_bound(
         backend,
         ctx,
-        [ASSIGN_PERMISSION, *(p.code for p in role_perms)],
+        [p.code for p in role_perms],
+        authorizing_permission=ASSIGN_PERMISSION,
         scope_type=scope_type,
         unit=unit,
         include_descendants=include_descendants,
@@ -694,22 +802,7 @@ def revoke_assignment(
     ctx.membership.refresh_from_db()
 
     backend = DefaultPolicyBackend(clock=clock, cache_backend=cache_backend)
-    target_res = _target_resource_for_scope(
-        tenant_id=assignment.tenant_id,
-        scope_type=assignment.scope_type,
-        unit=assignment.unit,
-        resource_type=assignment.resource_type,
-        resource_id=assignment.resource_id,
-    )
-    if not _granter_covers_scope(
-        backend,
-        ctx,
-        REVOKE_PERMISSION,
-        scope_type=assignment.scope_type,
-        unit=assignment.unit,
-        include_descendants=bool(assignment.include_descendants),
-        target_res=target_res,
-    ):
+    if not actor_may_revoke(backend, ctx, assignment):
         raise GrantGovernanceError(
             f"Actor lacks revoke permission {REVOKE_PERMISSION!r} for the assignment's scope"
         )

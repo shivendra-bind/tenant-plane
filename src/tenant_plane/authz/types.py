@@ -34,6 +34,15 @@ class ResourceRef:
                 unit_path=obj.get("unit_path"),
                 obj=obj,
             )
+        described = getattr(obj, "resource_type", None) or (
+            resource_type and (hasattr(obj, "pk") or hasattr(obj, "id"))
+        )
+        # A bare id, queryset or class has no tenant to check, so it must not pass as a resource.
+        if isinstance(obj, type) or not (isinstance(obj, Model) or described):
+            raise TypeError(
+                f"Cannot use {type(obj).__name__} as a resource: pass a model instance, a mapping, "
+                "a ResourceRef, or an object with a 'resource_type'"
+            )
         meta = getattr(obj, "_meta", None)
         r_type = (
             resource_type

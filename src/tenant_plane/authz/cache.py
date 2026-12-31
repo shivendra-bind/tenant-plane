@@ -343,9 +343,34 @@ def _on_role_max_delegable_changed(
     _role_m2m_changed("max_delegable", sender, instance, action, reverse, pk_set)
 
 
+def _before_role_save(sender: Any, instance: Any, update_fields: Any = None, **kwargs: Any) -> None:
+    """Remember the stored rules so ``_on_role_saved`` can audit what changed."""
+    if update_fields is not None and "policy_rules" not in update_fields:
+        return
+    stored = sender._base_manager.filter(pk=instance.pk).values_list("policy_rules", flat=True)
+    instance._tp_old_policy_rules = list(stored.first() or [])
+
+
 def _on_role_saved(sender: Any, instance: Any, created: bool, **kwargs: Any) -> None:
+    from tenant_plane.authz.signals import role_permissions_changed
+
     if not created:
         _bump_tenants_for_role(instance)
+    old = instance.__dict__.pop("_tp_old_policy_rules", None)
+    new = list(instance.policy_rules or [])
+    if old is None or old == new:
+        return
+    changed = [rule for rule in old if rule not in new] + [rule for rule in new if rule not in old]
+    role_permissions_changed.send(
+        sender=sender,
+        ctx=current_context(),
+        role=instance,
+        field="policy_rules",
+        action="changed",
+        permission_codes=sorted({str(rule.get("permission", "")) for rule in changed}),
+        old_policy_rules=old,
+        new_policy_rules=new,
+    )
 
 
 def _on_assignment_saved(sender: Any, instance: Any, **kwargs: Any) -> None:
@@ -362,7 +387,7 @@ def _on_tenant_authz_deleted(sender: Any, instance: Any, **kwargs: Any) -> None:
 
 
 def connect_cache_invalidation_signals() -> None:
-    from django.db.models.signals import m2m_changed, post_delete, post_save
+    from django.db.models.signals import m2m_changed, post_delete, post_save, pre_save
 
     from tenant_plane.authz.models import Group, Role
 
@@ -380,6 +405,11 @@ def connect_cache_invalidation_signals() -> None:
         _on_role_max_delegable_changed,
         sender=Role.max_delegable.through,
         dispatch_uid="tenant_plane_authz_role_max_delegable_changed",
+    )
+    pre_save.connect(
+        _before_role_save,
+        sender=Role,
+        dispatch_uid="tenant_plane_authz_role_before_save",
     )
     post_save.connect(
         _on_role_saved,

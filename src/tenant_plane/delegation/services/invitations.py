@@ -27,6 +27,7 @@ from tenant_plane.authz.services.grants import (
     authority_upper_bound,
     clamp_valid,
     evaluate_grant_coverage,
+    role_rule_problem,
 )
 from tenant_plane.authz.services.sod import check_sod_for_permissions
 from tenant_plane.authz.signals import assignment_granted, assignment_revoked
@@ -199,6 +200,9 @@ def _validate_inviter_delegable_permissions(
                 p.code for p in inviter_role.max_delegable.all()
             )
 
+    problem = role_rule_problem(role, {p.code for p in role_perms})
+    if problem is not None:
+        raise DelegationGovernanceError(problem)
     target_role_rules = _cached_rules_for_role(role)
     for perm in role_perms:
         if not perm.delegable:
@@ -212,6 +216,7 @@ def _validate_inviter_delegable_permissions(
             include_descendants=include_descendants,
             target_res=target_res,
             target_role_rules=target_role_rules,
+            conferring=True,
         )
         if not ok:
             raise DelegationGovernanceError(
@@ -241,7 +246,8 @@ def _clamp_to_authority(
     upper = authority_upper_bound(
         backend,
         ctx,
-        [INVITE_PERMISSION, *(p.code for p in role.permissions.all())],
+        [p.code for p in role.permissions.all()],
+        authorizing_permission=INVITE_PERMISSION,
         scope_type=scope_type,
         unit=host_unit,
         include_descendants=include_descendants,
